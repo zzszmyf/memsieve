@@ -247,11 +247,18 @@ func run(ctx context.Context, args []string, stderr io.Writer, ready func(addr s
 			logger.Info("loaded schema file", "file", cfg.schemaFile, "tables", names)
 		}
 		if cfg.dataDir != "" {
+			start := time.Now()
 			counts, err := server.PreloadDataDir(eng, cfg.dataDir)
 			if err != nil {
 				return fmt.Errorf("data-dir: %w", err)
 			}
-			logger.Info("preloaded NDJSON data", "dir", cfg.dataDir, "rows", counts)
+			elapsed := time.Since(start)
+			logger.Info("preloaded NDJSON data",
+				"dir", cfg.dataDir,
+				"rows", counts,
+				"elapsed", elapsed.String(),
+				"elapsed_ms", elapsed.Milliseconds(),
+			)
 		}
 	}
 	if cfg.saveSnapshot != "" {
