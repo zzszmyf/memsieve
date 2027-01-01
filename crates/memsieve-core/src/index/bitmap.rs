@@ -444,6 +444,24 @@ impl BitmapIndex {
         out
     }
 
+    /// Lazily iterates rows in a value range in ascending row-id order.
+    ///
+    /// Merges the sorted posting-list iterators of matching distinct values
+    /// with a binary heap instead of materializing and unioning a full bitmap.
+    /// Useful when a query has a small `limit` and only needs the first few
+    /// rows. Duplicate row ids (impossible for a single column) are skipped.
+    pub fn range_iter(&self, lo: Bound<Value>, hi: Bound<Value>) -> RangeMergeIter<'_> {
+        let mut iters: Vec<roaring::bitmap::Iter<'_>> = Vec::new();
+        if self.bounds_valid(lo, hi) {
+            for (value, posting) in &self.maps {
+                if Self::in_range(*value, lo, hi) {
+                    iters.push(posting.effective().iter());
+                }
+            }
+        }
+        RangeMergeIter::new(iters)
+    }
+
     /// Row count for `value`.
     pub fn cardinality(&self, value: Value) -> u64 {
         if value.ty() != self.ty {
@@ -556,6 +574,51 @@ impl BitmapIndex {
                 .map(|(&v, posting)| (v, posting.deep_clone()))
                 .collect(),
             dirty: self.dirty,
+        }
+    }
+}
+
+/// K-way merge over sorted per-value posting-list iterators.
+///
+/// Yields row ids in ascending order without building an intermediate
+/// [`RoaringBitmap`].
+pub struct RangeMergeIter<'a> {
+    iters: Vec<roaring::bitmap::Iter<'a>>,
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<(RowId, usize)>>,
+    last: Option<RowId>,
+}
+
+impl<'a> RangeMergeIter<'a> {
+    fn new(mut iters: Vec<roaring::bitmap::Iter<'a>>) -> Self {
+        let mut heap = std::collections::BinaryHeap::with_capacity(iters.len());
+        for (i, it) in iters.iter_mut().enumerate() {
+            if let Some(row) = it.next() {
+                heap.push(std::cmp::Reverse((row, i)));
+            }
+        }
+        Self {
+            iters,
+            heap,
+            last: None,
+        }
+    }
+}
+
+impl Iterator for RangeMergeIter<'_> {
+    type Item = RowId;
+
+    #[inline]
+    fn next(&mut self) -> Option<RowId> {
+        loop {
+            let std::cmp::Reverse((row, i)) = self.heap.pop()?;
+            if let Some(next) = self.iters[i].next() {
+                self.heap.push(std::cmp::Reverse((next, i)));
+            }
+            if self.last == Some(row) {
+                continue;
+            }
+            self.last = Some(row);
+            return Some(row);
         }
     }
 }

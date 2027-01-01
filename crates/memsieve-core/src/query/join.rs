@@ -228,6 +228,74 @@ pub fn resolve_join_spec(
     })
 }
 
+/// Reusable single-row lookup-join probe.
+///
+/// Owns a small key scratch buffer so streaming callers can probe many rows
+/// without allocating per row.
+pub struct JoinProbe<'a> {
+    remote: &'a Table,
+    resolved: &'a ResolvedJoin,
+    kind: JoinKind,
+    key: Vec<Value>,
+}
+
+impl<'a> JoinProbe<'a> {
+    /// Validates the remote table and prepares reusable probe state.
+    pub fn new(remote: Option<&'a Table>, join: &'a JoinPlan) -> Result<Self, QueryError> {
+        let remote = remote.ok_or_else(|| QueryError::UnknownTable(join.spec.table.clone()))?;
+        Ok(Self {
+            remote,
+            resolved: &join.resolved,
+            kind: join.resolved.kind,
+            key: Vec::with_capacity(join.resolved.local_key_columns.len()),
+        })
+    }
+
+    /// Probes one local row, returning the emitted join pair if any.
+    ///
+    /// `inner` joins drop unmatched/filtered rows; `left` joins keep them with
+    /// a `None` remote row id.
+    pub fn probe(
+        &mut self,
+        local: &Table,
+        local_row: RowId,
+    ) -> Result<Option<(RowId, Option<RowId>)>, QueryError> {
+        self.key.clear();
+        for &col in &self.resolved.local_key_columns {
+            let v = local
+                .store()
+                .get_value_checked(local_row, col)
+                .map_err(|e| QueryError::Index(e.to_string()))?;
+            self.key.push(v);
+        }
+        let remote_row = self
+            .remote
+            .primary_index()
+            .get(&self.key)
+            .map_err(|e| QueryError::Index(e.to_string()))?;
+        let matched = match remote_row {
+            Some(rr) if self.remote.store().is_alive(rr) => {
+                if self
+                    .resolved
+                    .remote_predicates
+                    .iter()
+                    .all(|p| p.eval_row(self.remote.store(), rr))
+                {
+                    Some(rr)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match matched {
+            Some(rr) => Ok(Some((local_row, Some(rr)))),
+            None if self.kind == JoinKind::Left => Ok(Some((local_row, None))),
+            None => Ok(None),
+        }
+    }
+}
+
 /// Probes the remote primary hash index for every surviving local row.
 ///
 /// Complexity is O(candidates × 1 hash lookup); the remote table is never
@@ -239,41 +307,11 @@ pub fn execute_join(
     local_rows: &[RowId],
     join: &JoinPlan,
 ) -> Result<Vec<(RowId, Option<RowId>)>, QueryError> {
-    let remote = remote.ok_or_else(|| QueryError::UnknownTable(join.spec.table.clone()))?;
-    let resolved = &join.resolved;
+    let mut probe = JoinProbe::new(remote, join)?;
     let mut out = Vec::with_capacity(local_rows.len());
-    let mut key: Vec<Value> = Vec::with_capacity(resolved.local_key_columns.len());
     for &local_row in local_rows {
-        key.clear();
-        for &col in &resolved.local_key_columns {
-            let v = local
-                .store()
-                .get_value_checked(local_row, col)
-                .map_err(|e| QueryError::Index(e.to_string()))?;
-            key.push(v);
-        }
-        let remote_row = remote
-            .primary_index()
-            .get(&key)
-            .map_err(|e| QueryError::Index(e.to_string()))?;
-        let matched = match remote_row {
-            Some(rr) if remote.store().is_alive(rr) => {
-                if resolved
-                    .remote_predicates
-                    .iter()
-                    .all(|p| p.eval_row(remote.store(), rr))
-                {
-                    Some(rr)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        match matched {
-            Some(rr) => out.push((local_row, Some(rr))),
-            None if resolved.kind == JoinKind::Left => out.push((local_row, None)),
-            None => {}
+        if let Some(pair) = probe.probe(local, local_row)? {
+            out.push(pair);
         }
     }
     Ok(out)

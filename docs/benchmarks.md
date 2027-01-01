@@ -176,3 +176,29 @@ blocking.
 ## Optimization log (#21)
 
 _Appended per optimization commit._
+
+### 1. Streaming join probes with limit pushdown
+
+`JoinProbe` reuses a key scratch buffer and probes one local row at a time;
+`execute_with_scratch` now applies offset/limit while streaming candidate rows
+through the join (inner joins keep probing until `offset + limit` matched
+pairs are produced, left joins count unmatched rows as output pairs). Output
+order is unchanged (first `offset + limit` pairs of the full join result), and
+all filter/join oracle tests still pass.
+
+Criterion (1M rows, sample 20 / 1.5 s / 0.5 s):
+
+| benchmark | before | after | change |
+|---|---:|---:|---:|
+| `join/inner` | 203.3 µs | 35.2 µs | -82.7% |
+
+Go loadgen join query (`status = 1 AND region = 7` + join, `limit 100`):
+
+| run | before | after |
+|---|---:|---:|
+| c=1, n=1000, warmup 50 | p50 376 µs / p99 523 µs | p50 183 µs / p99 749 µs |
+| c=1, n=3000, warmup 200 | — | p50 159 µs / p99 251 µs / p999 526 µs |
+
+The join benchmark now meets the design target (p50 ≤ 100 µs in the core;
+HTTP p50 159–183 µs including Go/JSON/cgo overhead). Filter-only loadgen is
+unchanged (p50 ~229 µs, p99 ~326 µs at c=1), as expected.

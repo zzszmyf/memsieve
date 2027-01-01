@@ -288,58 +288,54 @@ pub fn execute_with_scratch(
             .map(|p| &p.compiled)
             .collect();
         let keep = |row: RowId| residual.iter().all(|c| c.eval_row(local.store(), row));
-        // Limit pushdown: without a join, candidates are scanned in ascending
-        // RowId order (the normalized output order), so we can stop early once
-        // `offset + limit` matches have been collected. With a join, offset and
-        // limit are applied after probing because inner joins drop rows and
-        // left joins keep unmatched rows with null remote columns.
-        let target = if plan.join.is_none() {
-            query.limit.map(|l| query.offset.saturating_add(l))
-        } else {
-            None
+        // Like filter-only execution, joins stream candidates in ascending
+        // RowId order, so offset and limit can be applied as pairs are
+        // produced: inner joins keep probing until enough pairs match and left
+        // joins emit unmatched rows as `None` remote pairs. The output order is
+        // unchanged (first `offset + limit` pairs of the full join result).
+        let mut probe = match &plan.join {
+            Some(join) => Some(super::join::JoinProbe::new(remote, join)?),
+            None => None,
         };
-        let mut matched: Vec<RowId> = Vec::new();
-        let consider = |matched: &mut Vec<RowId>, row: RowId| -> bool {
-            matched.push(row);
-            target == Some(matched.len())
+        let out_rows = &mut scratch.rows;
+        let out_pairs = &mut scratch.pairs;
+        let mut skipped = 0usize;
+        let mut accept = |row: RowId| -> Result<bool, QueryError> {
+            if !keep(row) {
+                return Ok(false);
+            }
+            let pair = match probe.as_mut() {
+                Some(p) => match p.probe(local, row)? {
+                    Some(pair) => pair,
+                    None => return Ok(false),
+                },
+                None => (row, None),
+            };
+            out_rows.push(row);
+            if skipped < query.offset {
+                skipped += 1;
+                return Ok(false);
+            }
+            out_pairs.push(pair);
+            Ok(query.limit.is_some_and(|l| out_pairs.len() >= l))
         };
         match &candidate {
             Some(bm) if !bm.is_empty() => {
-                if residual.is_empty() {
-                    for row in bm.iter() {
-                        if consider(&mut matched, row) {
-                            break;
-                        }
-                    }
-                } else {
-                    for row in bm.iter() {
-                        if keep(row) && consider(&mut matched, row) {
-                            break;
-                        }
+                for row in bm.iter() {
+                    if accept(row)? {
+                        break;
                     }
                 }
             }
             Some(_) => {}
             None => {
                 for row in local.store().iter_live() {
-                    if keep(row) && consider(&mut matched, row) {
+                    if accept(row)? {
                         break;
                     }
                 }
             }
         }
-        scratch.rows.extend_from_slice(&matched);
-        let all_pairs: Vec<(RowId, Option<RowId>)> = if let Some(join) = &plan.join {
-            super::join::execute_join(local, remote, &plan, &scratch.rows, join)?
-        } else {
-            scratch.rows.iter().map(|&r| (r, None)).collect()
-        };
-        let start = query.offset.min(all_pairs.len());
-        let end = match query.limit {
-            Some(l) => start.saturating_add(l).min(all_pairs.len()),
-            None => all_pairs.len(),
-        };
-        scratch.pairs.extend_from_slice(&all_pairs[start..end]);
     }
 
     let ids: Vec<RowId> = scratch.pairs.iter().map(|(r, _)| *r).collect();
