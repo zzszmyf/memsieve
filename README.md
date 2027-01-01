@@ -165,6 +165,29 @@ Full API reference (C ABI, Go binding, schema/query/explain/batch/stats JSON,
 HTTP endpoints, error envelopes, limits, timeouts and metrics) is in
 [`docs/api.md`](docs/api.md).
 
+### Fast restarts with binary snapshots
+
+For large datasets, convert the schema + NDJSON data once into a binary
+columnar snapshot (`MSNP` format) and load that at startup instead of parsing
+NDJSON and rebuilding indexes:
+
+```sh
+# One-shot conversion (writes the snapshot and exits without serving):
+./go/bin/memsieve-server \
+  --schema-file examples/schema.json --data-dir examples/data \
+  --save-snapshot /tmp/example.msnap --save-snapshot-only
+
+# Cold start from the snapshot (skips --schema-file/--data-dir):
+./go/bin/memsieve-server --addr 127.0.0.1:8080 --snapshot /tmp/example.msnap &
+```
+
+`--save-snapshot <path>` without `--save-snapshot-only` saves after startup
+preload and then serves normally. Snapshots preserve tables, indexes,
+dictionary and catalog generation, are validated with a CRC32 footer, and fail
+cleanly on corrupt/truncated/version-mismatched files. On a local 1M-row
+dataset this cuts startup from ~2.1 s to ~0.31 s and peak RSS by ~28%; see
+[`docs/benchmarks-snapshot.md`](docs/benchmarks-snapshot.md).
+
 ## Generate a larger dataset and run benchmarks / loadgen
 
 Use the deterministic generator to write 1M `items` + 10k `campaigns` rows

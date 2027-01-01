@@ -39,7 +39,9 @@ summarised in §9.
 
 ### Non-goals (v0.1.0)
 
-- No disk persistence / WAL (snapshots can be serialized later).
+- No WAL, replication or durability guarantees; the binary snapshot format
+  (`MSNP`, issue #28, §12) supports fast cold-start restore but is not a
+  write-ahead log.
 - No distributed sharding or replication.
 - No general SQL optimizer; query shapes are fixed (filter conjunction + FK
   lookup join) and specialized for speed.
@@ -433,6 +435,8 @@ ms_engine_t *ms_engine_new(const char *schema_json);
 void         ms_engine_free(ms_engine_t *engine);
 int          ms_table_create(ms_engine_t *engine, const char *table_json);
 int          ms_load_ndjson(ms_engine_t *engine, const char *table, const char *path);
+int          ms_save_snapshot(ms_engine_t *engine, const char *path);
+ms_engine_t *ms_engine_new_from_snapshot(const char *path);
 int          ms_apply_batch(ms_engine_t *engine, const char *table, const char *batch_json);
 char        *ms_query_json(ms_engine_t *engine, const char *req_json);
 char        *ms_stats_json(ms_engine_t *engine);
@@ -443,7 +447,7 @@ const char  *ms_version(void);
 ```
 
 - All fallible functions return an `ms_error_code` (`MS_OK = 0` through
-  `MS_ERR_INTERNAL = 11`); `char *` functions return heap strings on success
+  `MS_ERR_SNAPSHOT = 12`); `char *` functions return heap strings on success
   and `NULL` on failure. The full table is in [`docs/api.md`](api.md) §2.
 - Every entry point wraps its body in `catch_unwind`; a panic is reported as
   `MS_ERR_PANIC` (with a message in the thread-local last error) instead of
@@ -463,8 +467,9 @@ const char  *ms_version(void);
 - `go/internal/msffi` links the staged static archive
   `dist/lib/libmemsieve_ffi.a` via cgo with a single C helper per call that
   copies the thread-local error message before returning to Go. It exposes
-  `Engine` (`New`, `Close`, `CreateTable`, `LoadNDJSON`, `ApplyBatch`,
-  `ApplyBatchJSON`, `Query`, `QueryJSON`, `Stats`, `Version`), raw-JSON
+  `Engine` (`New`, `Close`, `CreateTable`, `LoadNDJSON`, `SaveSnapshot`,
+  `OpenSnapshot`, `ApplyBatch`, `ApplyBatchJSON`, `Query`, `QueryJSON`,
+  `Stats`, `Version`), raw-JSON
   preserving `QueryResponse`, `EngineError` (code + message) and the error-code
   constants. `Close` waits for in-flight calls via an `RWMutex`; calls after
   `Close` return `ErrClosed`.
@@ -476,10 +481,13 @@ const char  *ms_version(void);
     engine snapshot/batch stats.
   - `GET  /healthz`, `GET  /metrics` (Prometheus), `GET /debug/pprof/*`.
 - `go/cmd/memsieve-server` loads configuration from flags/environment
-  (`--addr`, `--schema-file`, `--data-dir`, `--log-level`, `--max-body-bytes`,
-  `--max-limit`, `--query-timeout`, `--max-concurrent-queries`, `--gzip`,
-  `--shutdown-timeout`), creates an empty engine, applies schema files,
-  preloads `<table>.ndjson` files, serves JSON `slog` access logs, and drains
+  (`--addr`, `--schema-file`, `--data-dir`, `--snapshot`, `--save-snapshot`,
+  `--save-snapshot-only`, `--log-level`, `--max-body-bytes`, `--max-limit`,
+  `--query-timeout`, `--max-concurrent-queries`, `--gzip`,
+  `--shutdown-timeout`), either loads a binary snapshot with `--snapshot` or
+  creates an empty engine, applies schema files and preloads
+  `<table>.ndjson` files, optionally writes `--save-snapshot` (and exits with
+  `--save-snapshot-only`), serves JSON `slog` access logs, and drains
   in-flight requests on `SIGINT`/`SIGTERM`. See [`docs/api.md`](api.md) §7.
 - Limits: request bodies are capped with `http.MaxBytesReader`
   (`--max-body-bytes`, default 4 MiB, `413 body_too_large`); `limit` must be
@@ -518,6 +526,11 @@ const char  *ms_version(void);
   (filters, join, JSON wire path, updates; baseline + regression checker) and a
   Go load generator with HDR latency histograms; see
   [`docs/benchmarks.md`](benchmarks.md), `make bench` and `make loadgen`.
+- **Snapshots** (`tests/snapshot.rs` in the core, FFI/Go tests): binary
+  round-trips for every column type and index kind, golden/oracle query
+  equivalence, free-list/delta-posting behavior, cached memory accounting,
+  corrupt/truncated/wrong-version/schema-mismatch errors, and server
+  save+restart integration.
 - **CI** (`.github/workflows/ci.yml`): Rust fmt/clippy/test on macOS arm64 and
   Linux x86_64; Go build/vet/test with FFI staging and C smoke test on both
   platforms; cbindgen header freshness check on Linux.
@@ -540,6 +553,14 @@ issue #15) on a 1M-row generated `items` table:
   primary-key lookup 458 ns vs 459 ns, cluster composite lookup 5.79 µs vs
   6.79 µs (-15%), residual scan 454 µs vs 528 µs (-14%). No regression above
   5%.
+- **Binary snapshot cold start** (issue #28, local Apple M2 Pro, warm cache):
+  1M rows NDJSON 1.90 s load / 2.07 s wall / 318.7 MiB peak RSS vs snapshot
+  188 ms load / 0.31 s wall / 228.6 MiB peak RSS (10.1x faster load, -28% RSS;
+  snapshot 78.5 MB vs 101.2 MB NDJSON, save 0.58 s); 5M rows NDJSON
+  21.9–26.8 s vs snapshot 0.89–1.11 s (~20–30x faster), peak RSS
+  1253.9 MiB → 982.6–1037.6 MiB, save 3.26 s / 389.5 MB. Full commands and
+  per-run numbers are in
+  [`docs/benchmarks-snapshot.md`](benchmarks-snapshot.md).
 
 ### Criterion and loadgen results (issues #20/#21)
 
@@ -596,9 +617,95 @@ noted):
 - **M5 FFI + Go** — C ABI, cgo binding, HTTP service, metrics/limits/hardening. Done.
 - **M6 Perf & release** — benchmarks, loadgen, hot-path optimizations, docs, CHANGELOG, v0.1.0. Tracked in #20–#22.
 
+## 12. Binary snapshots (issue #28)
+
+The binary columnar snapshot format (`MSNP` v1, `src/snapshot.rs`) provides fast
+cold start without parsing NDJSON, rebuilding indexes or allocating per-row
+values. `Engine::save_snapshot(path)` streams the current immutable catalog
+(`generation`, engine `Dictionary` and every table) from a 1 MiB buffered
+writer to a temporary sibling file and renames it on success.
+`Engine::load_snapshot(path)` reads a snapshot into a brand-new `Catalog` and
+`Engine`; it publishes only after all structural checks and the footer checksum
+pass, so a corrupt/truncated file never leaves a partial engine behind.
+`Engine::restore_snapshot` is intentionally not provided; callers open a fresh
+engine (FFI `ms_engine_new_from_snapshot`, Go `msffi.OpenSnapshot`).
+
+### Format
+
+All multi-byte integers and column values are little-endian.
+
+```text
+offset  size  field
+0       4     magic "MSNP"
+4       4     format version (u32 = 1)
+8       4     flags (u32 = 0)
+12      4     endianness marker 0x01020304 (u32, written LE)
+16      8     catalog generation (u64)
+24      8     schema fingerprint (u64, FNV-1a 64 over table schemas)
+32      ...   dictionary: u32 count, then [u32 len + UTF-8 bytes]
+...     ...   tables: u32 count, then table blocks in table-name order:
+                - u32 len + schema JSON (serde TableSchema)
+                - row store: row_count u64, live_count u64,
+                  bit_len u64, word_count u32, alive words u64[],
+                  free_count u32, free RowId u32[],
+                  column_count u32, per column:
+                    type tag u8, length u64, chunk_count u32,
+                    per leaf chunk: chunk_len u32 + raw LE typed values
+                - primary index: key type tags, width u32, shard_bits u32,
+                  entry_count u64, shard_count u32, per shard:
+                    present u8, and if present entry_count u64 +
+                    [key_len u32 + encoded key bytes + RowId u32]
+                - cluster index: hash/cluster column indices, reversed u8,
+                  shard_bits u32, entry_count u64, key_width u32,
+                  shard_count u32, per shard: present u8, and if present
+                    chunk_count u32 + per chunk [chunk_len u32,
+                    flat encoded key bytes, RowId u32[]]
+                - bitmap index: column u32, type tag u8, distinct u32,
+                  per value: type tag u8 + fixed LE bytes,
+                  posting_len u32 + roaring native serialized bitmap
+EOF-4   4     CRC32 (IEEE, crc32fast) of every preceding byte
+```
+
+- Column leaf chunks use `LEAF_CHUNK_SIZE = 64` and store raw typed values
+  (`f64` as IEEE-754 `to_bits` so NaN payloads and `-0.0` round-trip).
+- Cluster index shards/chunks are serialized directly (no re-sorting or key
+  re-encoding on load); shard placement is verified against the deterministic
+  hash.
+- Bitmap postings are materialized to effective `RoaringBitmap`s on save using
+  the roaring crate's native `serialize_into`/`deserialize_from`; loaded
+  postings are base `Arc<RoaringBitmap>`s (no delta/lazy state). Values are
+  encoded with a type tag plus fixed-width LE bytes.
+- The schema fingerprint covers table names and serialized schema JSON in
+  sorted order. Embedded schema JSON and per-block metadata (column type tags
+  and lengths, primary key types/width, cluster key columns/reversal, bitmap
+  columns/types) are validated against each other on load; a mismatch returns
+  `SnapshotError::Schema`.
+- Cached memory accounting (`ColumnData::memory_bytes`, `ShardMap::
+  heap_key_bytes`, cluster shard `memory_bytes`) is recomputed from actual
+  buffer capacities on load, so `memory_usage()`/`unique_memory_usage()` are
+  accurate immediately.
+- Structural validation on load checks counts, chunk layout, liveness bitset
+  population, free-list uniqueness/range, shard placement, live row ids,
+  total index entries/postings vs live rows, and bounds against the remaining
+  file length to avoid large allocations on corrupt inputs. Full
+  `check_invariants()` remains available (and is exercised in tests) but is
+  not run on every load to keep cold start fast.
+
+### Errors and compatibility
+
+`SnapshotError` distinguishes `Io`, `BadMagic`, `UnsupportedVersion`,
+`BadEndianness`, `Schema`, `Corrupt` (truncation/trailing bytes/bad layout)
+and `ChecksumMismatch`. FFI maps I/O to `MS_ERR_IO`, schema problems to
+`MS_ERR_SCHEMA`, and format/corruption/checksum errors to `MS_ERR_SNAPSHOT`
+(12). Version 1 is the only supported format; files from another version fail
+with `UnsupportedVersion`. Restore preserves the saved `generation` and
+dictionary ids; `applied_batches` restarts at 0 because it counts batches
+applied in the current process.
+
 ## 11. Known limitations and future work
 
-- No persistence, WAL, replication or sharding; the engine is in-memory only.
+- No WAL, replication or sharding; the engine is in-memory only outside of
+  explicit binary snapshot save/restore (§12).
 - The planner uses the cluster index only for composite equality on hash
   columns; ordered/range cluster scans are not yet wired into filter execution
   (bitmap range is used when declared, otherwise residual). Bitmap range
@@ -620,6 +727,14 @@ noted):
   get unbounded `limit: null` semantics and must pass sane `limit`/`offset`.
 - All operations serialize through one writer gate; bulk NDJSON load clones
   the table before streaming, temporarily doubling memory for large tables.
+- Binary snapshots are format v1 only: there is no migration/upgrade path
+  between format versions, no incremental/partial snapshots, and loading
+  replaces a fresh engine rather than merging into an existing one. Delta
+  bitmap postings are materialized into base postings on save (saving while an
+  old snapshot is pinned can transiently materialize deltas). The CRC32 footer
+  detects accidental corruption but is not an authenticity/security check.
+  Snapshot load validates structure, counts, checksum and schema fingerprint
+  rather than running the full O(N) `check_invariants`.
 - FFI JSON encoding/decoding overhead per call is accepted for v0.1.0 (see ADR
   0004); Rust JSON overhead is measured at 0.4–2.1 µs, but the Go layer's
   double JSON conversion and middleware dominate HTTP p50/p99. A binary or

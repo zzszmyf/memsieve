@@ -77,6 +77,8 @@ ms_engine_t *ms_engine_new(const char *schema_json);
 void         ms_engine_free(ms_engine_t *engine);
 int          ms_table_create(ms_engine_t *engine, const char *table_json);
 int          ms_load_ndjson(ms_engine_t *engine, const char *table, const char *path);
+int          ms_save_snapshot(ms_engine_t *engine, const char *path);
+ms_engine_t *ms_engine_new_from_snapshot(const char *path);
 int          ms_apply_batch(ms_engine_t *engine, const char *table, const char *batch_json);
 char        *ms_query_json(ms_engine_t *engine, const char *req_json);
 char        *ms_stats_json(ms_engine_t *engine);
@@ -109,6 +111,23 @@ const char  *ms_version(void);
   `generation + 1`; on error the published catalog, dictionary and generation
   are unchanged (all-or-nothing, even though the low-level loader is
   streaming).
+- `ms_save_snapshot(engine, path)` — saves the current catalog snapshot
+  (generation, dictionary and all tables) to `path` in the binary `MSNP`
+  format (§2.1). `path` must be non-empty UTF-8 (`MS_ERR_INVALID_ARG` for
+  null/empty); I/O errors are `MS_ERR_IO`; schema serialization problems are
+  `MS_ERR_SCHEMA`; format/write failures are `MS_ERR_SNAPSHOT`. The write
+  streams through a 1 MiB buffer to a temporary sibling file and renames on
+  success; on failure the target path is not replaced.
+- `ms_engine_new_from_snapshot(path)` — loads a binary `MSNP` snapshot file and
+  returns a new engine handle owning the restored catalog (generation,
+  dictionary and all tables), or `NULL` on failure with the last-error slot
+  set. `path` must be non-empty UTF-8 (`MS_ERR_INVALID_ARG` otherwise); file
+  I/O errors are `MS_ERR_IO`; embedded schema/metadata mismatches are
+  `MS_ERR_SCHEMA`; bad magic, unsupported version/endianness, truncation,
+  corruption or checksum mismatch are `MS_ERR_SNAPSHOT`. The whole file is
+  parsed and verified before a handle is returned; no partial engine is
+  exposed. The restored engine is fully writable: `ms_apply_batch` publishes
+  `generation + 1` and `applied_batches` starts at 0.
 - `ms_apply_batch(engine, table, batch_json)` — parses and applies a batch
   (§5). Empty table name is `MS_ERR_INVALID_ARG`; unknown table is
   `MS_ERR_TABLE_NOT_FOUND`; malformed batch JSON or any per-op validation
@@ -135,6 +154,31 @@ const char  *ms_version(void);
   is undefined behaviour.
 - `ms_version()` — returns a static NUL-terminated version string (`0.1.0`).
 
+### Binary snapshots (`MSNP`, issue #28)
+
+`ms_save_snapshot` / `ms_engine_new_from_snapshot` and
+`Engine::save_snapshot` / `Engine::load_snapshot` use a single-file,
+little-endian, versioned, self-describing format:
+
+- header: magic `MSNP`, version `1`, flags `0`, endianness marker
+  `0x01020304`, catalog `generation`, schema fingerprint (FNV-1a 64);
+- `Tag32` dictionary strings;
+- one block per table: schema JSON, raw leaf-chunk columns (`LEAF_CHUNK_SIZE`
+  = 64), liveness bitset words, free list, primary index shard entries,
+  cluster index shards/chunks (flat encoded key bytes + row ids) and bitmap
+  index postings (typed value + native roaring bitmap serialization);
+- footer: CRC32 of all preceding bytes.
+
+All multi-byte integers and raw typed values are little-endian; `f64` is
+stored by bit pattern. On load, embedded schema JSON is validated against
+per-block column types, key layouts and index metadata; counts, liveness,
+free-list, shard placement and total postings are checked; cached memory
+accounting fields are recomputed from the actual allocations. Delta bitmap
+postings are materialized into base postings on save and restored as base
+postings. Single-version compatibility only (v1); there is no incremental
+snapshot or merge-into-existing-engine operation. See `docs/design.md` §12 and
+`crates/memsieve-core/API.md` for the full layout.
+
 ### Error codes (`ms_error_code`)
 
 | code | value | meaning |
@@ -148,9 +192,10 @@ const char  *ms_version(void);
 | `MS_ERR_TABLE_NOT_FOUND` | 6 | unknown table (including query/join target) |
 | `MS_ERR_BATCH` | 7 | malformed batch JSON or rejected operation |
 | `MS_ERR_LOAD` | 8 | NDJSON line failed to parse or validate |
-| `MS_ERR_IO` | 9 | NDJSON file I/O error |
+| `MS_ERR_IO` | 9 | file I/O error (NDJSON load or snapshot save/load) |
 | `MS_ERR_PANIC` | 10 | panic caught at the FFI boundary |
 | `MS_ERR_INTERNAL` | 11 | internal error (e.g. NUL in a result string or serialization failure) |
+| `MS_ERR_SNAPSHOT` | 12 | snapshot bad magic/version/endianness, truncation, corruption or checksum mismatch |
 
 Functions that return `int` return `MS_OK` on success. Functions that return
 `char *` return a heap-allocated string on success and `NULL` on failure, with
@@ -165,9 +210,10 @@ the code set in the thread-local last-error slot.
   error message, valid until the next `ms_*` call on the same thread that sets
   or clears the error. `ms_last_error_code()` returns the matching code
   (`MS_OK` when no error is set). The thread-local slot is cleared on entry to
-  `ms_engine_new`, `ms_table_create`, `ms_load_ndjson`, `ms_apply_batch`,
-  `ms_query_json` and `ms_stats_json`; it is not changed by `ms_string_free`,
-  `ms_engine_free`, `ms_version`, `ms_last_error` or `ms_last_error_code`.
+  `ms_engine_new`, `ms_engine_new_from_snapshot`, `ms_table_create`,
+  `ms_load_ndjson`, `ms_save_snapshot`, `ms_apply_batch`, `ms_query_json` and
+  `ms_stats_json`; it is not changed by `ms_string_free`, `ms_engine_free`,
+  `ms_version`, `ms_last_error` or `ms_last_error_code`.
   Because it is thread-local, read it on the same thread as the failed call
   (the Go wrapper copies the message inside the same C helper call).
 - `ms_engine_free(NULL)` is a no-op; `ms_engine_free` must not run concurrently
@@ -476,6 +522,8 @@ defer eng.Close()
 
 err = eng.CreateTable(schemaJSON)  // single schema object
 err = eng.LoadNDJSON("items", "/path/items.ndjson")
+err = eng.SaveSnapshot("/path/items.msnap") // binary MSNP snapshot
+restored, err := msffi.OpenSnapshot("/path/items.msnap") // new *Engine
 err = eng.ApplyBatch("items", &msffi.Batch{Ops: []msffi.BatchOp{{Op: "delete", Key: raw}}})
 err = eng.ApplyBatchJSON("items", []byte(batchJSON))
 
@@ -493,6 +541,10 @@ v := msffi.Version()               // "0.1.0"
 ```
 
 - `New("")` creates an empty engine; `New(schemaJSON)` creates one table.
+  `OpenSnapshot(path)` loads a binary snapshot into a new engine (same error
+  mapping as the C ABI; corrupt/version/checksum errors use `CodeSnapshot`).
+  `(*Engine).SaveSnapshot(path)` writes the current catalog snapshot;
+  after `Close` both snapshot helpers follow the usual `ErrClosed`/NUL rules.
 - `QueryRequest` mirrors the core wire format (`Table`, `Filters`, `Join`,
   `Select`, `Limit *int`, `Offset`, `Explain`, `Format`). `Filter.Value` and
   `QueryResponse.Rows`/`Explain` keep `json.RawMessage` so large `u64` values
@@ -505,7 +557,7 @@ v := msffi.Version()               // "0.1.0"
   based helper, no Go string conversion). `Generation` calls
   `ms_engine_generation` (O(1)) and avoids `Stats()`.
 - `EngineError{Code int, Message string}` carries the C ABI error code and
-  message; constants `CodeOK`..`CodeInternal` mirror `ms_error_code`.
+  message; constants `CodeOK`..`CodeSnapshot` mirror `ms_error_code`.
 - `Engine` is safe for concurrent use: methods take an `RLock`, `Close`
   takes the write lock so it waits for in-flight calls and is idempotent;
   subsequent calls return `ErrClosed`.
@@ -585,6 +637,9 @@ random bytes hex-encoded).
 | `--addr` | `MEMSIERVE_ADDR` | `:8080` | listen address |
 | `--schema-file` | `MEMSIERVE_SCHEMA_FILE` | — | schema object or JSON array applied at startup |
 | `--data-dir` | `MEMSIERVE_DATA_DIR` | — | preload `<table>.ndjson` files into existing tables |
+| `--snapshot` | `MEMSIERVE_SNAPSHOT` | — | load a binary MSNP snapshot at startup; skips schema/data-dir; cannot be combined with them |
+| `--save-snapshot` | `MEMSIERVE_SAVE_SNAPSHOT` | — | after startup preload (or snapshot load), write a binary MSNP snapshot to this path and log size/time |
+| `--save-snapshot-only` | `MEMSIERVE_SAVE_SNAPSHOT_ONLY` | `false` | exit before listening after writing `--save-snapshot` (requires `--save-snapshot`) |
 | `--log-level` | `MEMSIERVE_LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` (JSON `slog` to stderr) |
 | `--max-body-bytes` | `MEMSIERVE_MAX_BODY_BYTES` | `4194304` | request body limit (4 MiB) |
 | `--max-limit` | `MEMSIERVE_MAX_LIMIT` | `1000` | maximum query `limit` |
@@ -599,12 +654,33 @@ Flags take precedence over environment variables; invalid env values and
 positional arguments abort startup. Zero/invalid numeric `server.Config`
 fields are normalized to defaults when constructing the server in Go.
 
-Startup order: create empty engine → apply `--schema-file` (single schema
-object or JSON array) → preload `--data-dir` (`*.ndjson` in sorted filename
-order; table name from the file name; every table must already exist) → listen.
-Schema and data errors abort startup with a non-zero exit code and a
-`memsieve-server: ...` message on stderr. The HTTP server uses
-`ReadHeaderTimeout: 10s` and `IdleTimeout: 120s`.
+Startup order: if `--snapshot` is set, load that binary snapshot into a fresh
+engine (skipping schema/data preload; combining `--snapshot` with
+`--schema-file` or `--data-dir` is a startup error) → otherwise create an
+empty engine, apply `--schema-file` (single schema object or JSON array), then
+preload `--data-dir` (`*.ndjson` in sorted filename order; table name from the
+file name; every table must already exist) → if `--save-snapshot` is set, write
+the snapshot and log `bytes` and `elapsed_ms` → if `--save-snapshot-only` is
+set, exit 0 without listening → listen. Schema, data and snapshot errors abort
+startup with a non-zero exit code and a `memsieve-server: ...` message on
+stderr. The HTTP server uses `ReadHeaderTimeout: 10s` and `IdleTimeout: 120s`.
+
+Snapshot conversion example (one-shot; no HTTP listener is started):
+
+```sh
+# Convert an NDJSON dataset (schema + data-dir) into a binary snapshot:
+./go/bin/memsieve-server \
+  --schema-file /data/schema.json --data-dir /data \
+  --save-snapshot /data/items.msnap --save-snapshot-only
+
+# Fast cold start from the snapshot (skip schema-file and data-dir):
+./go/bin/memsieve-server --addr 127.0.0.1:8080 --snapshot /data/items.msnap
+```
+
+Without `--save-snapshot-only` the server saves the snapshot and then serves
+normally; `--save-snapshot` can also be combined with `--snapshot` to rewrite a
+loaded snapshot. Startup logs report `loaded binary snapshot` / `preloaded
+NDJSON data` / `saved binary snapshot` with `elapsed_ms` and sizes.
 
 ### 8.4 Limits, timeouts and load shedding
 
@@ -725,6 +801,17 @@ curl -sS http://127.0.0.1:8080/metrics | head
 
 kill $SERVER_PID
 wait $SERVER_PID 2>/dev/null || true
+```
+
+For faster restarts, convert the dataset once to a binary snapshot and load it
+with `--snapshot`:
+
+```sh
+./go/bin/memsieve-server \
+  --schema-file examples/schema.json --data-dir examples/data \
+  --save-snapshot /tmp/example.msnap --save-snapshot-only
+
+./go/bin/memsieve-server --addr 127.0.0.1:8080 --snapshot /tmp/example.msnap &
 ```
 
 Creating a table at runtime (empty server):

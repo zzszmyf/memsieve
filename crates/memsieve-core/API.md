@@ -213,6 +213,51 @@ FFI/Go tests can reuse the same NDJSON files and expected responses.
   acquire-load; the immutable catalog is fully constructed before publish and
   never mutated afterwards, so readers observe a consistent snapshot.
 
+### Binary snapshots (issue #28)
+
+`memsieve_core::snapshot` (re-exported as `SnapshotError` and `SnapshotInfo`)
+implements the `MSNP` v1 binary columnar snapshot format:
+
+- `Engine::save_snapshot(path) -> Result<SnapshotInfo, SnapshotError>` —
+  streams the current immutable catalog (generation, engine `Dictionary`, all
+  tables) to a temporary sibling file and renames it into place on success.
+  Peak memory stays bounded (1 MiB write buffer, no serialized copy). Returns
+  `SnapshotInfo { generation, tables, live_rows, bytes }`.
+- `Engine::load_snapshot(path) -> Result<Engine, SnapshotError>` — associated
+  function that parses a snapshot into a brand-new `Catalog`/`Engine` and
+  returns it only after all structural checks and the CRC32 footer pass.
+  There is no restore-into-existing-engine operation.
+- Layout (little-endian): header (`MSNP` magic, version `1`, flags `0`,
+  endianness marker `0x01020304`, generation, schema fingerprint), dictionary
+  strings (u32 length + UTF-8), tables in name order (schema JSON, raw
+  leaf-chunk columns of `LEAF_CHUNK_SIZE = 64` typed values, liveness bitset,
+  free list, primary shard entries, cluster shard chunks with flat encoded keys
+  + row ids, bitmap postings with typed value + roaring native serialization),
+  footer CRC32. `f64` values are stored by bit pattern (NaN payloads and
+  `-0.0` preserved).
+- Delta bitmap postings are materialized into base `RoaringBitmap`s on save
+  and restored as base postings. Cluster shards/chunks are restored directly
+  without re-sorting; primary shard maps are pre-sized to their stored entry
+  counts. Cached memory accounting (`ColumnData::memory_bytes`,
+  `ShardMap::heap_key_bytes`, cluster shard `memory_bytes`) is recomputed from
+  actual capacities.
+- Validation: magic, version, endianness, embedded schema JSON vs stored
+  column type tags/lengths, primary key types/width, cluster key metadata vs
+  schema declaration, bitmap column/type, shard counts/placement, live row ids
+  in index entries/postings, counts vs live rows, liveness bitset population,
+  free-list uniqueness/range, trailing bytes, and CRC32. Errors are
+  `SnapshotError::{Io, BadMagic, UnsupportedVersion, BadEndianness, Schema,
+  Corrupt, ChecksumMismatch}`. Full `Table::check_invariants()` is not run on
+  load (to keep cold start fast) but is exercised by tests; callers can invoke
+  it on restored tables if desired.
+- Compatibility/limits: format v1 only, no migration between versions, no
+  incremental/partial snapshots, no WAL/durability guarantees. `generation`,
+  dictionary ids and the free-list order are preserved; `applied_batches`
+  restarts at 0. The CRC32 is an integrity check, not an authenticity check.
+- Measured locally (1M rows, Apple M2 Pro): ~188 ms restore vs ~1.9 s NDJSON
+  preload (10x) with ~228 MiB vs ~319 MiB peak RSS; see
+  `docs/benchmarks-snapshot.md`.
+
 ### Batch apply semantics on `Engine`
 
 - `Engine::apply_batch(table, WriteBatch) -> Result<ApplyStats, EngineError>`

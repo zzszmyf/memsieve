@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Binary columnar snapshot format (`MSNP` v1) for fast cold start (#28):
+  `Engine::save_snapshot` / `Engine::load_snapshot`, FFI `ms_save_snapshot` /
+  `ms_engine_new_from_snapshot` (`MS_ERR_SNAPSHOT = 12`), Go
+  `SaveSnapshot` / `OpenSnapshot`, and server flags `--snapshot`,
+  `--save-snapshot`, `--save-snapshot-only` (plus env vars). Streams raw
+  column chunks, liveness/free list, primary shards, cluster chunks and
+  roaring bitmap postings with a CRC32 footer, schema fingerprint and
+  version/endianness validation.
+
 ## [0.1.0] - 2027-01-01
 
 Initial release: in-memory table engine with a Rust core, C ABI, Go cgo
