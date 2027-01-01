@@ -15,8 +15,13 @@ serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
+criterion = "0.5"
 proptest = "1"
 
 [[example]]
 name = "memsieve-gen"
 path = "examples/gen.rs"
+
+[[bench]]
+name = "core"
+harness = false

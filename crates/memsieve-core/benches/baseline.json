@@ -1,0 +1,12 @@
+{
+  "filter_conjunction_2": 14887.36,
+  "filter_conjunction_4": 23679.19,
+  "filter_conjunction_8": 24315.79,
+  "filter_eq_high_cardinality": 2487.24,
+  "filter_eq_low_cardinality": 5692.81,
+  "filter_pk_eq": 582.9,
+  "filter_range": 610445.12,
+  "join_inner": 201895.51,
+  "update_apply_batch_10k": 49162381.83,
+  "update_apply_batch_1k": 3321180.14
+}

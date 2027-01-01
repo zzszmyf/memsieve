@@ -107,3 +107,29 @@ jobs:
         run: |
           scripts/gen-header.sh
           git diff --exit-code -- crates/memsieve-ffi/include/memsieve.h
+
+  bench:
+    name: bench smoke (criterion)
+    # Soft-fail initially: the committed baseline was recorded on the macOS
+    # arm64 reference machine documented in docs/benchmarks.md, while CI runs
+    # on shared Ubuntu runners. A >20% median regression fails this job once
+    # continue-on-error is removed (see docs/benchmarks.md).
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ runner.os }}
+
+      - name: Criterion smoke and regression check
+        env:
+          MEMSIERVE_BENCH_SAMPLE_SIZE: "10"
+          MEMSIERVE_BENCH_MEASUREMENT_TIME: "1"
+          MEMSIERVE_BENCH_WARMUP_TIME: "0.5"
+        run: |
+          cargo bench -p memsieve-core --bench core
+          python3 crates/memsieve-core/benches/check_regression.py
