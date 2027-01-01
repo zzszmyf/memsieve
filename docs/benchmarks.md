@@ -239,3 +239,27 @@ Go loadgen (filter query, c=1, n=3000, warmup 200): p50 229 µs (baseline) →
 numbers are dominated by Go/JSON/cgo overhead (~150–200 µs) and were measured
 while the shared host was under heavy load; the engine-side savings are
 visible in Criterion, and the HTTP path is targeted in the next optimizations.
+
+### 3. Thread-local `QueryScratch` reuse
+
+The default `execute()` path now reuses a thread-local `QueryScratch`
+(`RefCell`, falling back to a fresh scratch if re-entered) instead of
+allocating candidate/result vectors per query. This benefits every caller of
+`Engine::query`, `query_json`, `Catalog::query` and the FFI `ms_query_json`
+path.
+
+Criterion (1M rows, sample 20 / 1.5 s / 0.5 s):
+
+| benchmark | before | after | change |
+|---|---:|---:|---:|
+| `filter/eq_low_cardinality` | 2.93 µs | 2.55 µs | -13% |
+| `filter/pk_eq` | 0.70 µs | 0.43 µs | -39% |
+| `filter/range` | 4.66 µs | 4.20 µs | -10% |
+| `filter/conjunction_2` | 11.53 µs | 10.57 µs | -8% |
+| `filter/conjunction_4` | 15.47 µs | 13.50 µs | -13% |
+| `join/inner` | 30.2 µs | 29.0 µs | -4% |
+
+Go loadgen (filter query, c=1, n=3000, warmup 200): p50 239 µs, p99 435 µs;
+join query c=1: p50 161 µs, p99 266 µs — unchanged within noise, confirming
+that the HTTP-level latency is dominated by the Go/JSON/cgo stack rather than
+the Rust engine allocations (see the JSON hot-path evaluation below).

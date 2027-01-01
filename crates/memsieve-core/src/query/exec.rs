@@ -354,15 +354,30 @@ fn project(
     Ok(rows)
 }
 
+thread_local! {
+    /// Per-thread scratch buffers reused across queries to avoid allocating
+    /// candidate/result vectors on every request.
+    static THREAD_SCRATCH: std::cell::RefCell<QueryScratch> =
+        std::cell::RefCell::new(QueryScratch::default());
+}
+
 /// Executes `query` against `local` (and optional join target `remote`).
+///
+/// Reuses per-thread scratch buffers; if the thread-local is already borrowed
+/// (re-entrant call) it falls back to a fresh scratch value.
 pub fn execute(
     local: &Table,
     remote: Option<&Table>,
     dict: &Dictionary,
     query: &Query,
 ) -> Result<QueryResult, QueryError> {
-    let mut scratch = QueryScratch::default();
-    execute_with_scratch(local, remote, dict, query, &mut scratch)
+    THREAD_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => execute_with_scratch(local, remote, dict, query, &mut scratch),
+        Err(_) => {
+            let mut scratch = QueryScratch::default();
+            execute_with_scratch(local, remote, dict, query, &mut scratch)
+        }
+    })
 }
 
 /// Executes `query` reusing caller-provided scratch buffers.
