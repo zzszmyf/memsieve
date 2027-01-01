@@ -1,7 +1,9 @@
 //! Secondary data structures maintained alongside the row store.
 
+pub mod cluster;
 pub mod primary;
 
+pub use cluster::ClusterIndex;
 pub use primary::{EncodedKey, PrimaryIndex};
 
 use crate::schema::ColumnType;

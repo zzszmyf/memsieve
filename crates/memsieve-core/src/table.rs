@@ -1,7 +1,7 @@
 //! In-memory table combining the row store with indexes.
 
 use crate::batch::{ApplyStats, WriteBatch};
-use crate::index::{IndexError, PrimaryIndex};
+use crate::index::{ClusterIndex, IndexError, PrimaryIndex};
 use crate::schema::{ColumnType, TableSchema};
 use crate::store::{RowStore, StoreError};
 use crate::value::{Dictionary, RowId, Value, ValueError, ValueRef};
@@ -46,6 +46,24 @@ pub enum TableError {
     Index(#[from] IndexError),
 }
 
+fn map_cluster_error(pk_cols: &[usize], e: IndexError) -> TableError {
+    match e {
+        IndexError::DuplicateKey => TableError::DuplicateKey,
+        IndexError::KeyWidthMismatch { expected, got } => {
+            TableError::KeyWidthMismatch { expected, got }
+        }
+        IndexError::KeyTypeMismatch { col, expected, got } => {
+            let schema_col = pk_cols.get(col).copied().unwrap_or(col);
+            TableError::KeyTypeMismatch {
+                col: schema_col,
+                expected,
+                got,
+            }
+        }
+        other => TableError::Index(other),
+    }
+}
+
 /// Result of an upsert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpsertOutcome {
@@ -61,6 +79,7 @@ pub struct Table {
     schema: Arc<TableSchema>,
     store: RowStore,
     primary: PrimaryIndex,
+    clusters: Vec<ClusterIndex>,
 }
 
 impl Table {
@@ -77,16 +96,27 @@ impl Table {
             .iter()
             .map(|&col| schema.columns()[col].ty)
             .collect();
+        let clusters = schema
+            .cluster_keys()
+            .iter()
+            .map(|key| ClusterIndex::new(&schema, key).expect("validated schema cluster key"))
+            .collect();
         Self {
             schema,
             store,
             primary: PrimaryIndex::new(key_types),
+            clusters,
         }
     }
 
     /// Primary-key hash index.
     pub fn primary_index(&self) -> &PrimaryIndex {
         &self.primary
+    }
+
+    /// Cluster indexes in schema declaration order.
+    pub fn cluster_indexes(&self) -> &[ClusterIndex] {
+        &self.clusters
     }
 
     fn map_index_error(&self, e: IndexError) -> TableError {
@@ -238,6 +268,12 @@ impl Table {
         self.primary
             .insert(&key, row)
             .map_err(|e| self.map_index_error(e))?;
+        let pk_cols = self.schema.primary_key_columns().to_vec();
+        for cluster in &mut self.clusters {
+            cluster
+                .insert_row(row, values)
+                .map_err(|e| map_cluster_error(&pk_cols, e))?;
+        }
         Ok(row)
     }
 
@@ -296,14 +332,24 @@ impl Table {
 
     /// Approximate heap usage in bytes.
     pub fn memory_usage(&self) -> usize {
-        self.store.memory_usage() + self.primary.memory_usage()
+        self.store.memory_usage()
+            + self.primary.memory_usage()
+            + self
+                .clusters
+                .iter()
+                .map(ClusterIndex::memory_usage)
+                .sum::<usize>()
     }
 
     /// Verifies store and index invariants.
     pub fn check_invariants(&self) -> Result<(), String> {
         self.store.check_invariants()?;
         self.primary
-            .check_invariants(&self.store, self.schema.primary_key_columns())
+            .check_invariants(&self.store, self.schema.primary_key_columns())?;
+        for cluster in &self.clusters {
+            cluster.check_invariants(&self.store)?;
+        }
+        Ok(())
     }
 }
 
