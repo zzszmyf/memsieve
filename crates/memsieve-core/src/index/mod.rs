@@ -1,8 +1,10 @@
 //! Secondary data structures maintained alongside the row store.
 
+pub mod bitmap;
 pub mod cluster;
 pub mod primary;
 
+pub use bitmap::BitmapIndex;
 pub use cluster::ClusterIndex;
 pub use primary::{EncodedKey, PrimaryIndex};
 

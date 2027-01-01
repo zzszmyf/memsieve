@@ -1,6 +1,6 @@
 //! Write batches applied to a table.
 
-use crate::table::{Table, TableError, UpsertOutcome};
+use crate::table::{Table, TableError};
 use crate::value::Value;
 use serde::{Deserialize, Serialize};
 
@@ -76,21 +76,7 @@ impl WriteBatch {
 
     /// Applies every operation in order and returns effect counts.
     pub fn apply(&self, table: &mut Table) -> Result<ApplyStats, TableError> {
-        let mut stats = ApplyStats::default();
-        for op in &self.ops {
-            match op {
-                WriteOp::Upsert(values) => match table.upsert_row(values)? {
-                    UpsertOutcome::Inserted(_) => stats.inserted += 1,
-                    UpsertOutcome::Updated(_) => stats.updated += 1,
-                },
-                WriteOp::Delete(key) => {
-                    if table.delete_by_key(key)? {
-                        stats.deleted += 1;
-                    }
-                }
-            }
-        }
-        Ok(stats)
+        table.apply_batch(self)
     }
 }
 

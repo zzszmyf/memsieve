@@ -59,6 +59,16 @@ pub fn load_ndjson<R: BufRead>(
     dict: &mut Dictionary,
     reader: R,
 ) -> Result<LoadStats, LoadError> {
+    let result = load_ndjson_inner(table, dict, reader);
+    table.rebuild_dirty_indexes();
+    result
+}
+
+fn load_ndjson_inner<R: BufRead>(
+    table: &mut Table,
+    dict: &mut Dictionary,
+    reader: R,
+) -> Result<LoadStats, LoadError> {
     let mut stats = LoadStats::default();
     for (idx, line) in reader.lines().enumerate() {
         let line_no = idx + 1;
@@ -96,7 +106,7 @@ pub fn load_ndjson<R: BufRead>(
             };
             values.push(value);
         }
-        match table.insert_row(&values) {
+        match table.insert_row_deferred(&values) {
             Ok(_) => stats.rows += 1,
             Err(TableError::DuplicateKey) => {
                 return Err(LoadError::line(line_no, "duplicate primary key"))

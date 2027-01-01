@@ -1,7 +1,8 @@
 //! In-memory table combining the row store with indexes.
 
+use crate::batch::WriteOp;
 use crate::batch::{ApplyStats, WriteBatch};
-use crate::index::{ClusterIndex, IndexError, PrimaryIndex};
+use crate::index::{BitmapIndex, ClusterIndex, IndexError, PrimaryIndex};
 use crate::schema::{ColumnType, TableSchema};
 use crate::store::{RowStore, StoreError};
 use crate::value::{Dictionary, RowId, Value, ValueError, ValueRef};
@@ -64,6 +65,19 @@ fn map_cluster_error(pk_cols: &[usize], e: IndexError) -> TableError {
     }
 }
 
+fn map_index_error_plain(e: IndexError) -> TableError {
+    match e {
+        IndexError::DuplicateKey => TableError::DuplicateKey,
+        IndexError::KeyWidthMismatch { expected, got } => {
+            TableError::KeyWidthMismatch { expected, got }
+        }
+        IndexError::KeyTypeMismatch { col, expected, got } => {
+            TableError::KeyTypeMismatch { col, expected, got }
+        }
+        other => TableError::Index(other),
+    }
+}
+
 /// Result of an upsert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpsertOutcome {
@@ -80,6 +94,7 @@ pub struct Table {
     store: RowStore,
     primary: PrimaryIndex,
     clusters: Vec<ClusterIndex>,
+    bitmaps: Vec<BitmapIndex>,
 }
 
 impl Table {
@@ -101,11 +116,17 @@ impl Table {
             .iter()
             .map(|key| ClusterIndex::new(&schema, key).expect("validated schema cluster key"))
             .collect();
+        let bitmaps = schema
+            .bitmap_columns()
+            .iter()
+            .map(|&col| BitmapIndex::new(col, schema.columns()[col].ty))
+            .collect();
         Self {
             schema,
             store,
             primary: PrimaryIndex::new(key_types),
             clusters,
+            bitmaps,
         }
     }
 
@@ -117,6 +138,23 @@ impl Table {
     /// Cluster indexes in schema declaration order.
     pub fn cluster_indexes(&self) -> &[ClusterIndex] {
         &self.clusters
+    }
+
+    /// Bitmap indexes in schema declaration order.
+    pub fn bitmap_indexes(&self) -> &[BitmapIndex] {
+        &self.bitmaps
+    }
+
+    /// Bitmap index for a column, if declared.
+    pub fn bitmap_index_for_column(&self, col: usize) -> Option<&BitmapIndex> {
+        self.bitmaps.iter().find(|b| b.column() == col)
+    }
+
+    /// Rebuilds dirty sorted arrays for all bitmap indexes.
+    pub fn rebuild_dirty_indexes(&mut self) {
+        for b in &mut self.bitmaps {
+            b.rebuild_sorted();
+        }
     }
 
     fn map_index_error(&self, e: IndexError) -> TableError {
@@ -255,6 +293,15 @@ impl Table {
 
     /// Inserts a new row; rejects duplicate primary keys.
     pub fn insert_row(&mut self, values: &[Value]) -> Result<RowId, TableError> {
+        let row = self.insert_row_deferred(values)?;
+        self.rebuild_dirty_indexes();
+        Ok(row)
+    }
+
+    /// Like [`insert_row`](Self::insert_row) but leaves bitmap sorted arrays
+    /// dirty for a later [`rebuild_dirty_indexes`](Self::rebuild_dirty_indexes)
+    /// call (used by bulk loader and batch apply).
+    pub fn insert_row_deferred(&mut self, values: &[Value]) -> Result<RowId, TableError> {
         let key = self.extract_key(values)?;
         if self
             .primary
@@ -274,30 +321,79 @@ impl Table {
                 .insert_row(row, values)
                 .map_err(|e| map_cluster_error(&pk_cols, e))?;
         }
+        for idx in &mut self.bitmaps {
+            let value = values[idx.column()];
+            idx.insert(row, value).map_err(map_index_error_plain)?;
+        }
         Ok(row)
     }
 
     /// Inserts a new row or updates the existing row with the same key.
     pub fn upsert_row(&mut self, values: &[Value]) -> Result<UpsertOutcome, TableError> {
+        let outcome = self.upsert_row_deferred(values)?;
+        self.rebuild_dirty_indexes();
+        Ok(outcome)
+    }
+
+    /// Deferred variant of [`upsert_row`](Self::upsert_row).
+    pub fn upsert_row_deferred(&mut self, values: &[Value]) -> Result<UpsertOutcome, TableError> {
         let key = self.extract_key(values)?;
         if let Some(row) = self
             .primary
             .get(&key)
             .map_err(|e| self.map_index_error(e))?
         {
+            let old_values = self.store.get_row(row)?;
             self.store.update_row(row, values)?;
+            let pk_cols = self.schema.primary_key_columns().to_vec();
+            for cluster in &mut self.clusters {
+                cluster
+                    .erase_row(row, &old_values)
+                    .map_err(|e| map_cluster_error(&pk_cols, e))?;
+                cluster
+                    .insert_row(row, values)
+                    .map_err(|e| map_cluster_error(&pk_cols, e))?;
+            }
+            for idx in &mut self.bitmaps {
+                let col = idx.column();
+                let old_v = old_values[col];
+                let new_v = values[col];
+                if old_v != new_v {
+                    idx.erase(row, old_v).map_err(map_index_error_plain)?;
+                    idx.insert(row, new_v).map_err(map_index_error_plain)?;
+                }
+            }
             Ok(UpsertOutcome::Updated(row))
         } else {
             let row = self.store.insert_row(values)?;
             self.primary
                 .insert(&key, row)
                 .map_err(|e| self.map_index_error(e))?;
+            let pk_cols = self.schema.primary_key_columns().to_vec();
+            for cluster in &mut self.clusters {
+                cluster
+                    .insert_row(row, values)
+                    .map_err(|e| map_cluster_error(&pk_cols, e))?;
+            }
+            for idx in &mut self.bitmaps {
+                let value = values[idx.column()];
+                idx.insert(row, value).map_err(map_index_error_plain)?;
+            }
             Ok(UpsertOutcome::Inserted(row))
         }
     }
 
     /// Deletes the row with this primary key; returns whether it existed.
     pub fn delete_by_key(&mut self, key: &[Value]) -> Result<bool, TableError> {
+        let deleted = self.delete_by_key_deferred(key)?;
+        if deleted {
+            self.rebuild_dirty_indexes();
+        }
+        Ok(deleted)
+    }
+
+    /// Deferred variant of [`delete_by_key`](Self::delete_by_key).
+    pub fn delete_by_key_deferred(&mut self, key: &[Value]) -> Result<bool, TableError> {
         self.validate_key(key)?;
         let Some(row) = self
             .primary
@@ -306,13 +402,45 @@ impl Table {
         else {
             return Ok(false);
         };
+        let old_values = self.store.get_row(row)?;
+        let pk_cols = self.schema.primary_key_columns().to_vec();
+        for cluster in &mut self.clusters {
+            cluster
+                .erase_row(row, &old_values)
+                .map_err(|e| map_cluster_error(&pk_cols, e))?;
+        }
+        for idx in &mut self.bitmaps {
+            let value = old_values[idx.column()];
+            idx.erase(row, value).map_err(map_index_error_plain)?;
+        }
         self.store.delete_row(row)?;
         Ok(true)
     }
 
-    /// Applies a batch of upserts/deletes.
+    /// Applies a batch of upserts/deletes, rebuilding bitmap sorted arrays
+    /// once at the end.
     pub fn apply_batch(&mut self, batch: &WriteBatch) -> Result<ApplyStats, TableError> {
-        batch.apply(self)
+        let mut stats = ApplyStats::default();
+        let mut result = Ok(());
+        for op in &batch.ops {
+            let step = match op {
+                WriteOp::Upsert(values) => self.upsert_row_deferred(values).map(|o| match o {
+                    UpsertOutcome::Inserted(_) => stats.inserted += 1,
+                    UpsertOutcome::Updated(_) => stats.updated += 1,
+                }),
+                WriteOp::Delete(key) => self.delete_by_key_deferred(key).map(|deleted| {
+                    if deleted {
+                        stats.deleted += 1;
+                    }
+                }),
+            };
+            if let Err(e) = step {
+                result = Err(e);
+                break;
+            }
+        }
+        self.rebuild_dirty_indexes();
+        result.map(|_| stats)
     }
 
     /// Returns a copy of all values of a live row.
@@ -348,6 +476,9 @@ impl Table {
             .check_invariants(&self.store, self.schema.primary_key_columns())?;
         for cluster in &self.clusters {
             cluster.check_invariants(&self.store)?;
+        }
+        for bitmap in &self.bitmaps {
+            bitmap.check_invariants(&self.store)?;
         }
         Ok(())
     }
@@ -461,5 +592,100 @@ mod tests {
             t.resolve_value("v", &serde_json::json!("x"), &d),
             Err(TableError::Value(ValueError::TypeMismatch { .. }))
         ));
+    }
+
+    #[test]
+    fn indexes_follow_upsert_and_delete() {
+        let schema = TableSchema::builder("t")
+            .columns([
+                ("k", ColumnType::U32),
+                ("h", ColumnType::U32),
+                ("c", ColumnType::U32),
+                ("tag", ColumnType::Tag32),
+            ])
+            .primary_key(["k"])
+            .cluster_key(crate::schema::ClusterKey::new(["h"], ["c"], false))
+            .bitmap_columns(["tag", "c"])
+            .build()
+            .unwrap();
+        let mut t = Table::new(schema);
+        let r1 = t
+            .insert_row(&[
+                Value::U32(1),
+                Value::U32(10),
+                Value::U32(1),
+                Value::Tag32(0),
+            ])
+            .unwrap();
+        let r2 = t
+            .insert_row(&[
+                Value::U32(2),
+                Value::U32(10),
+                Value::U32(2),
+                Value::Tag32(0),
+            ])
+            .unwrap();
+        // update non-key columns: moves cluster and bitmap postings
+        t.upsert_row(&[
+            Value::U32(1),
+            Value::U32(20),
+            Value::U32(2),
+            Value::Tag32(1),
+        ])
+        .unwrap();
+        assert_eq!(
+            t.get_row(r1).unwrap(),
+            vec![
+                Value::U32(1),
+                Value::U32(20),
+                Value::U32(2),
+                Value::Tag32(1)
+            ]
+        );
+        assert!(
+            t.cluster_indexes()[0]
+                .seek_group(&[Value::U32(10)])
+                .unwrap()
+                .collect::<Vec<_>>()
+                == vec![r2]
+        );
+        assert!(
+            t.cluster_indexes()[0]
+                .seek_group(&[Value::U32(20)])
+                .unwrap()
+                .collect::<Vec<_>>()
+                == vec![r1]
+        );
+        assert_eq!(
+            t.bitmap_index_for_column(3)
+                .unwrap()
+                .cardinality(Value::Tag32(0)),
+            1
+        );
+        assert_eq!(
+            t.bitmap_index_for_column(3)
+                .unwrap()
+                .cardinality(Value::Tag32(1)),
+            1
+        );
+        assert_eq!(
+            t.bitmap_index_for_column(2)
+                .unwrap()
+                .cardinality(Value::U32(2)),
+            2
+        );
+        t.delete_by_key(&[Value::U32(2)]).unwrap();
+        assert_eq!(
+            t.bitmap_index_for_column(3)
+                .unwrap()
+                .cardinality(Value::Tag32(0)),
+            0
+        );
+        assert!(t
+            .bitmap_index_for_column(3)
+            .unwrap()
+            .eq_bitmap(Value::Tag32(0))
+            .is_none());
+        t.check_invariants().unwrap();
     }
 }
