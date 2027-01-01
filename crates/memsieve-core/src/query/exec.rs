@@ -44,15 +44,20 @@ fn eval_primary_row(
     compiled: &CompiledPredicate,
 ) -> Result<Option<RowId>, QueryError> {
     let pk = local.schema().primary_key_columns();
-    let key_values: Vec<Value> = match compiled {
-        CompiledPredicate::Eq { col, value } => {
-            if pk.len() != 1 || pk[0] != *col {
-                return Err(QueryError::InvalidQuery(
-                    "primary hash predicate does not match key".into(),
-                ));
-            }
-            vec![*value]
+    if let CompiledPredicate::Eq { col, value } = compiled {
+        if pk.len() != 1 || pk[0] != *col {
+            return Err(QueryError::InvalidQuery(
+                "primary hash predicate does not match key".into(),
+            ));
         }
+        let row = local
+            .primary_index()
+            .get_single(*value)
+            .map_err(|e| QueryError::Index(e.to_string()))?;
+        return Ok(row.filter(|&r| local.store().is_alive(r)));
+    }
+    let key_values: Vec<Value> = match compiled {
+        CompiledPredicate::Eq { .. } => unreachable!(),
         CompiledPredicate::CompositeEq { cols, values } => {
             if cols.len() != pk.len() {
                 return Err(QueryError::InvalidQuery(

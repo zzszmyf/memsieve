@@ -263,3 +263,22 @@ Go loadgen (filter query, c=1, n=3000, warmup 200): p50 239 µs, p99 435 µs;
 join query c=1: p50 161 µs, p99 266 µs — unchanged within noise, confirming
 that the HTTP-level latency is dominated by the Go/JSON/cgo stack rather than
 the Rust engine allocations (see the JSON hot-path evaluation below).
+
+### 4. Zero-allocation single-column key lookup for PK and join probes
+
+Added `PrimaryIndex::get_single(Value)` (validates one column, encodes into an
+8-byte stack buffer and probes the sharded map), used by the single-row
+primary-key fast path and by `JoinProbe` when the join key is one column
+(composite keys keep the reused key-vector path).
+
+Criterion (1M rows, sample 30 / 2 s / 1 s):
+
+| benchmark | before | after | change |
+|---|---:|---:|---:|
+| `filter/pk_eq` | 0.43 µs | 0.393 µs | -9% |
+| `join/inner` | 29.0 µs | 25.5 µs | -12% |
+
+Go loadgen join query c=1 (n=3000, warmup 200): p50 161 → 152 µs, p99 266 →
+227 µs, p999 551 → 432 µs (HTTP overhead still dominates; core join is now
+25 µs, ~6× faster than the 203 µs baseline). Filter loadgen unchanged
+(p50 229 µs, p99 346 µs).

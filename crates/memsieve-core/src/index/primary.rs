@@ -314,6 +314,29 @@ impl PrimaryIndex {
         Ok(removed)
     }
 
+    /// Looks up a single-column key without building a key slice.
+    ///
+    /// Returns a key-width/type error if this index is not a single-column
+    /// index or `value` has the wrong type.
+    pub fn get_single(&self, value: Value) -> Result<Option<RowId>, IndexError> {
+        if self.key_types.len() != 1 {
+            return Err(IndexError::KeyWidthMismatch {
+                expected: 1,
+                got: self.key_types.len(),
+            });
+        }
+        if value.ty() != self.key_types[0] {
+            return Err(IndexError::KeyTypeMismatch {
+                col: 0,
+                expected: self.key_types[0],
+                got: value.ty(),
+            });
+        }
+        let mut buf = [0u8; 8];
+        write_value_into(value, &mut buf[..self.width]);
+        Ok(self.get_encoded(&buf[..self.width]))
+    }
+
     /// Looks up a key without allocating for keys up to 64 bytes.
     pub fn get(&self, key: &[Value]) -> Result<Option<RowId>, IndexError> {
         self.validate_key(key)?;

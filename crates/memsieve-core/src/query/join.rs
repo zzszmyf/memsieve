@@ -260,19 +260,32 @@ impl<'a> JoinProbe<'a> {
         local: &Table,
         local_row: RowId,
     ) -> Result<Option<(RowId, Option<RowId>)>, QueryError> {
-        self.key.clear();
-        for &col in &self.resolved.local_key_columns {
+        let remote_row = if self.resolved.local_key_columns.len() == 1
+            && self.resolved.remote_pk_columns.len() == 1
+        {
+            let col = self.resolved.local_key_columns[0];
             let v = local
                 .store()
                 .get_value_checked(local_row, col)
                 .map_err(|e| QueryError::Index(e.to_string()))?;
-            self.key.push(v);
-        }
-        let remote_row = self
-            .remote
-            .primary_index()
-            .get(&self.key)
-            .map_err(|e| QueryError::Index(e.to_string()))?;
+            self.remote
+                .primary_index()
+                .get_single(v)
+                .map_err(|e| QueryError::Index(e.to_string()))?
+        } else {
+            self.key.clear();
+            for &col in &self.resolved.local_key_columns {
+                let v = local
+                    .store()
+                    .get_value_checked(local_row, col)
+                    .map_err(|e| QueryError::Index(e.to_string()))?;
+                self.key.push(v);
+            }
+            self.remote
+                .primary_index()
+                .get(&self.key)
+                .map_err(|e| QueryError::Index(e.to_string()))?
+        };
         let matched = match remote_row {
             Some(rr) if self.remote.store().is_alive(rr) => {
                 if self
