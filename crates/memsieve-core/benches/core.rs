@@ -133,6 +133,16 @@ fn range(col: &str, lo: serde_json::Value, hi: serde_json::Value) -> FilterReque
     }
 }
 
+fn in_(col: &str, values: Vec<serde_json::Value>) -> FilterRequest {
+    FilterRequest {
+        col: ColumnRef::One(col.to_string()),
+        op: "in".to_string(),
+        value: Some(json!(values)),
+        include_lo: true,
+        include_hi: true,
+    }
+}
+
 fn q(filters: Vec<FilterRequest>, limit: Option<usize>) -> QueryRequest {
     QueryRequest {
         table: "items".to_string(),
@@ -199,6 +209,36 @@ fn bench_filters(c: &mut Criterion) {
     ];
     c.bench_function("filter/conjunction_8", |b| {
         let req = q(conj8.clone(), limit);
+        b.iter(|| f.engine.query(&req).expect("query ok"));
+    });
+
+    // Tag ids are raw `Tag32` ids in this fixture (`tag-01`/`tag-02` are the
+    // human-readable names of ids 1 and 2 in the generated dataset).
+    let eq_in = vec![
+        eq("status", json!(1)),
+        in_("region", vec![json!(1), json!(7), json!(9)]),
+    ];
+    c.bench_function("filter/eq_in_limit100", |b| {
+        let req = q(eq_in.clone(), limit);
+        b.iter(|| f.engine.query(&req).expect("query ok"));
+    });
+    c.bench_function("filter/eq_in_nolimit", |b| {
+        let req = q(eq_in.clone(), None);
+        b.iter(|| f.engine.query(&req).expect("query ok"));
+    });
+
+    let conjunction4 = vec![
+        eq("status", json!(1)),
+        in_("region", vec![json!(1), json!(7), json!(9)]),
+        range("bid", json!(100_000), json!(400_000)),
+        in_("tag", vec![json!(1), json!(2)]),
+    ];
+    c.bench_function("filter/conjunction4_limit100", |b| {
+        let req = q(conjunction4.clone(), limit);
+        b.iter(|| f.engine.query(&req).expect("query ok"));
+    });
+    c.bench_function("filter/conjunction4_nolimit", |b| {
+        let req = q(conjunction4.clone(), None);
         b.iter(|| f.engine.query(&req).expect("query ok"));
     });
 }

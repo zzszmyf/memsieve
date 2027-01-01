@@ -259,6 +259,204 @@ fn compute_candidate<'a>(
     })
 }
 
+/// Candidate stream for limit-aware early-stop execution.
+enum StreamCandidates<'a> {
+    /// Single borrowed posting list.
+    Single(roaring::bitmap::Iter<'a>),
+    /// Lazy k-way merge over per-value posting iterators (IN / range).
+    Merge(crate::index::bitmap::RangeMergeIter<'a>),
+    /// No matching rows.
+    Empty,
+}
+
+impl Iterator for StreamCandidates<'_> {
+    type Item = RowId;
+
+    #[inline]
+    fn next(&mut self) -> Option<RowId> {
+        match self {
+            StreamCandidates::Single(it) => it.next(),
+            StreamCandidates::Merge(it) => it.next(),
+            StreamCandidates::Empty => None,
+        }
+    }
+}
+
+/// Membership test for an indexed predicate that is not the driver.
+enum Membership<'a> {
+    /// `eq`: the candidate row must be in this posting list.
+    Posting(&'a RoaringBitmap),
+    /// `in` / `range`: the candidate row must be in one of these postings.
+    Postings(Vec<&'a RoaringBitmap>),
+    /// Non-bitmap index (primary hash / cluster): fall back to row
+    /// evaluation, which is equivalent to the index membership for a
+    /// consistent table.
+    Eval(&'a CompiledPredicate),
+}
+
+impl Membership<'_> {
+    #[inline]
+    fn contains(&self, local: &Table, row: RowId) -> bool {
+        match self {
+            Membership::Posting(p) => p.contains(row),
+            Membership::Postings(ps) => ps.iter().any(|p| p.contains(row)),
+            Membership::Eval(c) => c.eval_row(local.store(), row),
+        }
+    }
+}
+
+/// Strategy for selecting the streaming vs full-intersection executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecStrategy {
+    /// Choose based on the plan estimates and limit.
+    Auto,
+    /// Always use the limit-aware streaming path when structurally possible.
+    #[cfg(test)]
+    ForceStream,
+    /// Never use the streaming path.
+    #[cfg(test)]
+    ForceFull,
+}
+
+/// Relative per-candidate cost of the streaming path vs a bitmap-intersection
+/// element; streaming is selected when the expected number of candidate checks
+/// is at most `driver_estimate / STREAM_COST_FACTOR`.
+const STREAM_COST_FACTOR: f64 = 8.0;
+
+fn should_stream(local: &Table, plan: &Plan, needed: usize, _strategy: ExecStrategy) -> bool {
+    #[cfg(test)]
+    if _strategy == ExecStrategy::ForceFull {
+        return false;
+    }
+    if plan.join.is_some() {
+        return false;
+    }
+    let Some(driver) = plan.driver else {
+        return false;
+    };
+    let dp = &plan.predicates[driver];
+    if !matches!(dp.index, Some(IndexKind::Bitmap { .. })) {
+        return false;
+    }
+    if !matches!(
+        dp.compiled,
+        CompiledPredicate::Eq { .. }
+            | CompiledPredicate::In { .. }
+            | CompiledPredicate::Range { .. }
+    ) {
+        return false;
+    }
+    #[cfg(test)]
+    if _strategy == ExecStrategy::ForceStream {
+        return true;
+    }
+    if dp.estimate == 0 {
+        return false;
+    }
+    let live = local.live_count() as f64;
+    if live <= 0.0 {
+        return false;
+    }
+    let mut pass_rate = 1.0f64;
+    for &i in &plan.intersection_order {
+        if i == driver {
+            continue;
+        }
+        let sel = (plan.predicates[i].estimate as f64 / live).min(1.0);
+        if sel <= 0.0 {
+            return false;
+        }
+        pass_rate *= sel;
+    }
+    // Residual predicates have no cardinality estimate; assume each halves the
+    // pass rate so low-selectivity residuals make us prefer full intersection
+    // (which evaluates residuals only on the final candidate set).
+    let residual_count = plan.predicates.iter().filter(|p| p.index.is_none()).count();
+    let residual_pass = 0.5f64.powi(residual_count.min(8) as i32);
+    let expected_checks = (needed as f64) / (pass_rate * residual_pass).max(1e-12);
+    expected_checks * STREAM_COST_FACTOR <= dp.estimate as f64
+}
+
+/// Builds the streaming candidate iterator and membership checks for the
+/// driver and non-driver indexed predicates.
+fn build_stream<'a>(
+    local: &'a Table,
+    plan: &'a Plan,
+    driver: usize,
+) -> Result<(StreamCandidates<'a>, Vec<Membership<'a>>), QueryError> {
+    let dp = &plan.predicates[driver];
+    let IndexKind::Bitmap { column } = dp.index.expect("driver has bitmap index") else {
+        unreachable!("driver index is bitmap");
+    };
+    let bm = local.bitmap_index_for_column(column).ok_or_else(|| {
+        QueryError::InvalidQuery(format!("missing bitmap index on column {column}"))
+    })?;
+    let candidates = match &dp.compiled {
+        CompiledPredicate::Eq { value, .. } => match bm.eq_bitmap(*value) {
+            Some(posting) => StreamCandidates::Single(posting.iter()),
+            None => StreamCandidates::Empty,
+        },
+        CompiledPredicate::In { values, .. } => StreamCandidates::Merge(bm.in_iter(values)),
+        CompiledPredicate::Range { lo, hi, .. } => {
+            StreamCandidates::Merge(bm.range_iter(bound_from(lo), bound_from(hi)))
+        }
+        _ => {
+            return Err(QueryError::InvalidQuery(
+                "bitmap index used for incompatible predicate".into(),
+            ))
+        }
+    };
+    let mut checks = Vec::with_capacity(plan.predicates.len().saturating_sub(1));
+    for &i in &plan.intersection_order {
+        if i == driver {
+            continue;
+        }
+        let pp = &plan.predicates[i];
+        let Some(idx) = pp.index else {
+            continue;
+        };
+        match idx {
+            IndexKind::Bitmap { column } => {
+                let bm = local.bitmap_index_for_column(column).ok_or_else(|| {
+                    QueryError::InvalidQuery(format!("missing bitmap index on column {column}"))
+                })?;
+                match &pp.compiled {
+                    CompiledPredicate::Eq { value, .. } => match bm.eq_bitmap(*value) {
+                        Some(posting) => checks.push(Membership::Posting(posting)),
+                        None => {
+                            return Ok((StreamCandidates::Empty, Vec::new()));
+                        }
+                    },
+                    CompiledPredicate::In { values, .. } => {
+                        let postings = bm.postings_for_values(values);
+                        if postings.is_empty() {
+                            return Ok((StreamCandidates::Empty, Vec::new()));
+                        }
+                        checks.push(Membership::Postings(postings));
+                    }
+                    CompiledPredicate::Range { lo, hi, .. } => {
+                        let postings = bm.range_postings(bound_from(lo), bound_from(hi));
+                        if postings.is_empty() {
+                            return Ok((StreamCandidates::Empty, Vec::new()));
+                        }
+                        checks.push(Membership::Postings(postings));
+                    }
+                    _ => {
+                        return Err(QueryError::InvalidQuery(
+                            "bitmap index used for incompatible predicate".into(),
+                        ))
+                    }
+                }
+            }
+            IndexKind::PrimaryHash | IndexKind::Cluster { .. } => {
+                checks.push(Membership::Eval(&pp.compiled));
+            }
+            IndexKind::Residual => {}
+        }
+    }
+    Ok((candidates, checks))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectSource {
     Local,
@@ -393,6 +591,17 @@ pub fn execute_with_scratch(
     query: &Query,
     scratch: &mut QueryScratch,
 ) -> Result<QueryResult, QueryError> {
+    execute_with_scratch_strategy(local, remote, dict, query, scratch, ExecStrategy::Auto)
+}
+
+fn execute_with_scratch_strategy(
+    local: &Table,
+    remote: Option<&Table>,
+    dict: &Dictionary,
+    query: &Query,
+    scratch: &mut QueryScratch,
+    strategy: ExecStrategy,
+) -> Result<QueryResult, QueryError> {
     let plan = plan(local, remote, query)?;
     let select = if query.format == OutputFormat::Rows {
         compile_select(local, remote, query)?
@@ -405,76 +614,103 @@ pub fn execute_with_scratch(
     scratch.pairs.clear();
 
     if query.limit != Some(0) {
-        let mut candidate = compute_candidate(local, &plan, query.limit.is_some())?;
         let residual: Vec<&CompiledPredicate> = plan
             .predicates
             .iter()
             .filter(|p| p.index.is_none())
             .map(|p| &p.compiled)
             .collect();
-        let keep = |row: RowId| residual.iter().all(|c| c.eval_row(local.store(), row));
-        // Like filter-only execution, joins stream candidates in ascending
-        // RowId order, so offset and limit can be applied as pairs are
-        // produced: inner joins keep probing until enough pairs match and left
-        // joins emit unmatched rows as `None` remote pairs. The output order is
-        // unchanged (first `offset + limit` pairs of the full join result).
-        let mut probe = match &plan.join {
-            Some(join) => Some(super::join::JoinProbe::new(remote, join)?),
-            None => None,
-        };
-        let out_rows = &mut scratch.rows;
-        let out_pairs = &mut scratch.pairs;
-        let mut skipped = 0usize;
-        let mut accept = |row: RowId| -> Result<bool, QueryError> {
-            if !keep(row) {
-                return Ok(false);
+        let needed = query.offset.saturating_add(query.limit.unwrap_or(0));
+        if query.limit.is_some() && should_stream(local, &plan, needed, strategy) {
+            let driver = plan.driver.expect("streaming plan has a driver");
+            let (mut candidates, checks) = build_stream(local, &plan, driver)?;
+            let out_rows = &mut scratch.rows;
+            let out_pairs = &mut scratch.pairs;
+            let mut skipped = 0usize;
+            for row in &mut candidates {
+                if !checks.iter().all(|c| c.contains(local, row)) {
+                    continue;
+                }
+                if !residual.iter().all(|c| c.eval_row(local.store(), row)) {
+                    continue;
+                }
+                out_rows.push(row);
+                if skipped < query.offset {
+                    skipped += 1;
+                    continue;
+                }
+                out_pairs.push((row, None));
+                if query.limit.is_some_and(|l| out_pairs.len() >= l) {
+                    break;
+                }
             }
-            let pair = match probe.as_mut() {
-                Some(p) => match p.probe(local, row)? {
-                    Some(pair) => pair,
-                    None => return Ok(false),
-                },
-                None => (row, None),
+        } else {
+            let mut candidate = compute_candidate(local, &plan, query.limit.is_some())?;
+            let keep = |row: RowId| residual.iter().all(|c| c.eval_row(local.store(), row));
+            // Like filter-only execution, joins stream candidates in ascending
+            // RowId order, so offset and limit can be applied as pairs are
+            // produced: inner joins keep probing until enough pairs match and
+            // left joins emit unmatched rows as `None` remote pairs. The output
+            // order is unchanged (first `offset + limit` pairs of the full join
+            // result).
+            let mut probe = match &plan.join {
+                Some(join) => Some(super::join::JoinProbe::new(remote, join)?),
+                None => None,
             };
-            out_rows.push(row);
-            if skipped < query.offset {
-                skipped += 1;
-                return Ok(false);
-            }
-            out_pairs.push(pair);
-            Ok(query.limit.is_some_and(|l| out_pairs.len() >= l))
-        };
-        match &mut candidate {
-            Candidate::Empty => {}
-            Candidate::Single(row) => {
-                let row = *row;
-                accept(row)?;
-            }
-            Candidate::BitmapRef(bm) => {
-                for row in bm.iter() {
-                    if accept(row)? {
-                        break;
+            let out_rows = &mut scratch.rows;
+            let out_pairs = &mut scratch.pairs;
+            let mut skipped = 0usize;
+            let mut accept = |row: RowId| -> Result<bool, QueryError> {
+                if !keep(row) {
+                    return Ok(false);
+                }
+                let pair = match probe.as_mut() {
+                    Some(p) => match p.probe(local, row)? {
+                        Some(pair) => pair,
+                        None => return Ok(false),
+                    },
+                    None => (row, None),
+                };
+                out_rows.push(row);
+                if skipped < query.offset {
+                    skipped += 1;
+                    return Ok(false);
+                }
+                out_pairs.push(pair);
+                Ok(query.limit.is_some_and(|l| out_pairs.len() >= l))
+            };
+            match &mut candidate {
+                Candidate::Empty => {}
+                Candidate::Single(row) => {
+                    let row = *row;
+                    accept(row)?;
+                }
+                Candidate::BitmapRef(bm) => {
+                    for row in bm.iter() {
+                        if accept(row)? {
+                            break;
+                        }
                     }
                 }
-            }
-            Candidate::BitmapOwned(bm) => {
-                for row in bm.iter() {
-                    if accept(row)? {
-                        break;
+                Candidate::BitmapOwned(bm) => {
+                    for row in bm.iter() {
+                        if accept(row)? {
+                            break;
+                        }
                     }
                 }
-            }
-            Candidate::Range(iter) => {
-                for row in iter {
-                    if accept(row)? {
-                        break;
+                Candidate::Range(iter) => {
+                    for row in iter {
+                        if accept(row)? {
+                            break;
+                        }
                     }
                 }
-            }
-            Candidate::All => {
-                for row in local.store().iter_live() {
-                    if accept(row)? {
-                        break;
+                Candidate::All => {
+                    for row in local.store().iter_live() {
+                        if accept(row)? {
+                            break;
+                        }
                     }
                 }
             }
@@ -492,6 +728,24 @@ pub fn execute_with_scratch(
         None
     };
     Ok(QueryResult { ids, rows, explain })
+}
+
+/// Test-only helper to force the streaming or full-intersection strategy.
+#[cfg(test)]
+pub(crate) fn execute_forced(
+    local: &Table,
+    remote: Option<&Table>,
+    dict: &Dictionary,
+    query: &Query,
+    stream: bool,
+) -> Result<QueryResult, QueryError> {
+    let mut scratch = QueryScratch::default();
+    let strategy = if stream {
+        ExecStrategy::ForceStream
+    } else {
+        ExecStrategy::ForceFull
+    };
+    execute_with_scratch_strategy(local, remote, dict, query, &mut scratch, strategy)
 }
 
 /// Resolves and executes a wire request.

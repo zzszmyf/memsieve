@@ -738,9 +738,11 @@ enum Spec {
     StatusEq(u32),
     StatusIn(Vec<u32>),
     RegionEq(u32),
+    RegionIn(Vec<u32>),
     RegionRange(Option<u32>, Option<u32>, bool, bool),
     BidRange(Option<u64>, Option<u64>, bool, bool),
     TagEq(u32),
+    TagIn(Vec<u32>),
     ActiveEq(bool),
     DeltaNeq(i64),
     ScoreRange(Option<f64>, Option<f64>, bool, bool),
@@ -751,6 +753,7 @@ fn spec_strategy() -> impl Strategy<Value = Spec> {
         (0u32..8).prop_map(Spec::StatusEq),
         prop::collection::vec(0u32..6, 0..4).prop_map(Spec::StatusIn),
         (0u32..35).prop_map(Spec::RegionEq),
+        prop::collection::vec(0u32..35, 0..4).prop_map(Spec::RegionIn),
         (
             prop::option::of(0u32..35),
             prop::option::of(0u32..35),
@@ -766,6 +769,7 @@ fn spec_strategy() -> impl Strategy<Value = Spec> {
         )
             .prop_map(|(lo, hi, il, ih)| Spec::BidRange(lo, hi, il, ih)),
         (0u32..10).prop_map(Spec::TagEq),
+        prop::collection::vec(0u32..10, 0..4).prop_map(Spec::TagIn),
         any::<bool>().prop_map(Spec::ActiveEq),
         (-12i64..12).prop_map(Spec::DeltaNeq),
         (
@@ -783,6 +787,7 @@ fn spec_to_pred(s: &Spec) -> Predicate {
         Spec::StatusEq(v) => eq("status", Value::U32(*v)),
         Spec::StatusIn(vs) => in_("status", vs.iter().map(|&v| Value::U32(v)).collect()),
         Spec::RegionEq(v) => eq("region", Value::U32(*v)),
+        Spec::RegionIn(vs) => in_("region", vs.iter().map(|&v| Value::U32(v)).collect()),
         Spec::RegionRange(lo, hi, il, ih) => {
             range("region", lo.map(Value::U32), hi.map(Value::U32), *il, *ih)
         }
@@ -790,6 +795,7 @@ fn spec_to_pred(s: &Spec) -> Predicate {
             range("bid", lo.map(Value::U64), hi.map(Value::U64), *il, *ih)
         }
         Spec::TagEq(v) => eq("tag", Value::Tag32(*v)),
+        Spec::TagIn(vs) => in_("tag", vs.iter().map(|&v| Value::Tag32(v)).collect()),
         Spec::ActiveEq(v) => eq("active", Value::Bool(*v)),
         Spec::DeltaNeq(v) => neq("delta", Value::I64(*v)),
         Spec::ScoreRange(lo, hi, il, ih) => {
@@ -807,5 +813,45 @@ proptest! {
         let got = execute(&fx.table, None, &fx.dict, &query(preds.clone())).unwrap().ids;
         let want = naive_ids(&fx.table, &preds);
         prop_assert_eq!(got, want);
+    }
+
+    #[test]
+    fn streaming_matches_full_and_oracle(
+        specs in prop::collection::vec(spec_strategy(), 0..6),
+        limit in prop::option::of(prop_oneof![Just(0usize), Just(1), 2usize..120, Just(usize::MAX)]),
+        offset in 0usize..8,
+    ) {
+        use crate::query::exec::execute_forced;
+        let fx = build_fixture(160);
+        let preds: Vec<Predicate> = specs.iter().map(spec_to_pred).collect();
+        let base = query(preds.clone());
+        let full = execute_forced(&fx.table, None, &fx.dict, &base, false).unwrap();
+        let mut q = query(preds.clone());
+        q.limit = limit;
+        q.offset = offset;
+        let stream = execute_forced(&fx.table, None, &fx.dict, &q, true).unwrap();
+        let full_limited = execute_forced(&fx.table, None, &fx.dict, &q, false).unwrap();
+        let oracle_all = naive_ids(&fx.table, &preds);
+        let start = offset.min(oracle_all.len());
+        let end = match limit {
+            Some(l) => start.saturating_add(l).min(oracle_all.len()),
+            None => oracle_all.len(),
+        };
+        let want = oracle_all[start..end].to_vec();
+        prop_assert_eq!(&stream.ids, &want);
+        prop_assert_eq!(&full_limited.ids, &want);
+        prop_assert_eq!(stream.ids, full_limited.ids);
+        // Unbounded execution agrees as well.
+        let mut unbounded = query(preds);
+        unbounded.offset = offset;
+        let unbounded_stream = execute_forced(&fx.table, None, &fx.dict, &unbounded, true).unwrap();
+        let unbounded_full = execute_forced(&fx.table, None, &fx.dict, &unbounded, false).unwrap();
+        let want_unbounded = oracle_all[start.min(oracle_all.len())..].to_vec();
+        prop_assert_eq!(unbounded_stream.ids, want_unbounded.clone());
+        prop_assert_eq!(unbounded_full.ids, want_unbounded.clone());
+        // Full un-limited execution matches the oracle too.
+        let base_ids = full.ids;
+        let start0 = offset.min(base_ids.len());
+        prop_assert_eq!(&base_ids[start0..], &want_unbounded[..]);
     }
 }

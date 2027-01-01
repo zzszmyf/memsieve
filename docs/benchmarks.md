@@ -406,3 +406,62 @@ make loadgen
 # Loadgen join query
 make loadgen LOADGEN_ARGS="-query-file target/loadgen-data/join-query.json -c 1 -n 3000 -warmup 200"
 ```
+
+## v0.1.1 core optimizations
+
+Optimization log for issues #23 (limit-aware early-stop filters), #26 (faster
+NDJSON preload) and the core part of #24 (cheap `Engine::stats`).
+
+### #23 Limit-aware early-stop filter execution
+
+`query/exec.rs` now has a streaming path for filter-only queries with a
+`limit` when the expected number of candidate checks is small relative to the
+driver cardinality, using plan estimates (including a conservative 0.5 per
+residual predicate) and `STREAM_COST_FACTOR = 8`, with no effect on large-limit
+or no-limit queries.
+
+- The driver with the smallest estimated cardinality is iterated in ascending
+  `RowId` order: `eq` borrows the posting iterator, `in` lazily k-way merges
+  per-value posting iterators (no union bitmap; small merges use a linear scan
+  instead of a heap), `range` uses the lazy `range_iter`.
+- Each candidate is checked for membership (`contains`) in the other indexed
+  predicates' postings (most selective first, matching the planner's
+  intersection order) and then evaluated against residual predicates; rows are
+  skipped/collected until `offset + limit`. Results are identical to the
+  full-intersect then offset/limit path (including deterministic ascending
+  `RowId` order); differential property tests force both strategies and compare
+  against the naive oracle and each other.
+
+Criterion (1M rows / 10k campaigns, sample 10 / 1 s / 0.5 s, before = commit
+`d848571` + new benches, after = this change):
+
+| benchmark | before | after | change |
+|---|---:|---:|---:|
+| `filter/eq_low_cardinality` | 2.20 µs | 1.15 µs | -48% |
+| `filter/eq_high_cardinality` | 1.41 µs | 1.07 µs | -24% |
+| `filter/pk_eq` | 399 ns | 410 ns | noise |
+| `filter/range` | 4.20 µs | 4.04 µs | -4% |
+| `filter/conjunction_2` | 10.43 µs | 5.38 µs | -48% |
+| `filter/conjunction_4` | 13.3–14.5 µs | ~13.3–18.1 µs | noise, no regression (full path) |
+| `filter/conjunction_8` | 15.20 µs | 14.40 µs | -5% |
+| `filter/eq_in_limit100` | 104.6 µs | 7.77 µs | **-92.6%** |
+| `filter/eq_in_nolimit` | 176.9 µs | 185.0 µs | noise (full path) |
+| `filter/conjunction4_limit100` | 162.0 µs | ~165 µs | no regression (below streaming threshold at 1M) |
+| `filter/conjunction4_nolimit` | 162.6 µs | 164.1 µs | noise (full path) |
+
+At 1M rows the `conjunction4` query matches fewer than 100 rows in total
+(~70), so streaming would have to scan the whole driver posting for no early
+stop; the estimate threshold correctly keeps it on the full-intersection path.
+At 20M rows the driver is 600k and streaming is selected:
+`filter/eq_in_limit100` 11.7 µs (vs 3.76 ms no-limit), and
+`filter/conjunction4_limit100` ~3.8 ms vs ~4.6 ms no-limit (host was under
+heavy shared load; relative saving is ~17% because the residual predicate and
+two indexed membership checks still scan ~43k driver candidates, while the
+same candidate count is independent of table size — on tencent-us the old
+full-intersection path was 1.79 ms / 3.02 ms p50 at 20M).
+
+The new Criterion benches `filter/eq_in_limit100`, `filter/eq_in_nolimit`,
+`filter/conjunction4_limit100` and `filter/conjunction4_nolimit` are in
+`crates/memsieve-core/benches/core.rs`; run them with
+`MEMSIERVE_BENCH_ITEMS=20000000 MEMSIERVE_BENCH_CAMPAIGNS=200000` for the
+20M-row dataset.

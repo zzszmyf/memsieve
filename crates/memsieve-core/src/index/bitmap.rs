@@ -444,6 +444,33 @@ impl BitmapIndex {
         out
     }
 
+    /// Effective posting lists for the given values (wrong-typed or missing
+    /// values are skipped).
+    pub fn postings_for_values(&self, values: &[Value]) -> Vec<&RoaringBitmap> {
+        let mut out = Vec::new();
+        for &v in values {
+            if v.ty() == self.ty {
+                if let Some(posting) = self.maps.get(&v) {
+                    out.push(posting.effective());
+                }
+            }
+        }
+        out
+    }
+
+    /// Effective posting lists for distinct values matching the bounds.
+    pub fn range_postings(&self, lo: Bound<Value>, hi: Bound<Value>) -> Vec<&RoaringBitmap> {
+        let mut out = Vec::new();
+        if self.bounds_valid(lo, hi) {
+            for (value, posting) in &self.maps {
+                if Self::in_range(*value, lo, hi) {
+                    out.push(posting.effective());
+                }
+            }
+        }
+        out
+    }
+
     /// Lazily iterates rows in a value range in ascending row-id order.
     ///
     /// Merges the sorted posting-list iterators of matching distinct values
@@ -451,15 +478,24 @@ impl BitmapIndex {
     /// Useful when a query has a small `limit` and only needs the first few
     /// rows. Duplicate row ids (impossible for a single column) are skipped.
     pub fn range_iter(&self, lo: Bound<Value>, hi: Bound<Value>) -> RangeMergeIter<'_> {
-        let mut iters: Vec<roaring::bitmap::Iter<'_>> = Vec::new();
-        if self.bounds_valid(lo, hi) {
-            for (value, posting) in &self.maps {
-                if Self::in_range(*value, lo, hi) {
-                    iters.push(posting.effective().iter());
-                }
-            }
-        }
-        RangeMergeIter::new(iters)
+        RangeMergeIter::new(
+            self.range_postings(lo, hi)
+                .into_iter()
+                .map(|posting| posting.iter())
+                .collect(),
+        )
+    }
+
+    /// Lazily iterates rows whose value is one of `values` in ascending
+    /// row-id order, merging the per-value posting iterators without
+    /// materializing a union bitmap.
+    pub fn in_iter(&self, values: &[Value]) -> RangeMergeIter<'_> {
+        RangeMergeIter::new(
+            self.postings_for_values(values)
+                .into_iter()
+                .map(|posting| posting.iter())
+                .collect(),
+        )
     }
 
     /// Row count for `value`.
@@ -585,21 +621,39 @@ impl BitmapIndex {
 pub struct RangeMergeIter<'a> {
     iters: Vec<roaring::bitmap::Iter<'a>>,
     heap: std::collections::BinaryHeap<std::cmp::Reverse<(RowId, usize)>>,
+    /// Current head per iterator when merging a small number of streams
+    /// (linear scan is cheaper than a binary heap for k <= 8).
+    heads: Vec<Option<RowId>>,
+    linear: bool,
     last: Option<RowId>,
 }
 
 impl<'a> RangeMergeIter<'a> {
     fn new(mut iters: Vec<roaring::bitmap::Iter<'a>>) -> Self {
-        let mut heap = std::collections::BinaryHeap::with_capacity(iters.len());
-        for (i, it) in iters.iter_mut().enumerate() {
-            if let Some(row) = it.next() {
-                heap.push(std::cmp::Reverse((row, i)));
+        let linear = iters.len() <= 8;
+        if linear {
+            let heads = iters.iter_mut().map(|it| it.next()).collect();
+            Self {
+                iters,
+                heap: std::collections::BinaryHeap::new(),
+                heads,
+                linear,
+                last: None,
             }
-        }
-        Self {
-            iters,
-            heap,
-            last: None,
+        } else {
+            let mut heap = std::collections::BinaryHeap::with_capacity(iters.len());
+            for (i, it) in iters.iter_mut().enumerate() {
+                if let Some(row) = it.next() {
+                    heap.push(std::cmp::Reverse((row, i)));
+                }
+            }
+            Self {
+                iters,
+                heap,
+                heads: Vec::new(),
+                linear,
+                last: None,
+            }
         }
     }
 }
@@ -610,10 +664,25 @@ impl Iterator for RangeMergeIter<'_> {
     #[inline]
     fn next(&mut self) -> Option<RowId> {
         loop {
-            let std::cmp::Reverse((row, i)) = self.heap.pop()?;
-            if let Some(next) = self.iters[i].next() {
-                self.heap.push(std::cmp::Reverse((next, i)));
-            }
+            let row = if self.linear {
+                let mut best: Option<(RowId, usize)> = None;
+                for (i, head) in self.heads.iter().enumerate() {
+                    if let Some(r) = *head {
+                        if best.is_none_or(|(br, _)| r < br) {
+                            best = Some((r, i));
+                        }
+                    }
+                }
+                let (row, i) = best?;
+                self.heads[i] = self.iters[i].next();
+                row
+            } else {
+                let std::cmp::Reverse((row, i)) = self.heap.pop()?;
+                if let Some(next) = self.iters[i].next() {
+                    self.heap.push(std::cmp::Reverse((next, i)));
+                }
+                row
+            };
             if self.last == Some(row) {
                 continue;
             }
