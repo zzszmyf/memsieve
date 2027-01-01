@@ -1,6 +1,7 @@
 package msffi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -428,5 +430,159 @@ func TestConcurrentQueries(t *testing.T) {
 	}
 	if stats.TableLiveRows["items"] != 70 {
 		t.Fatalf("rows = %d, want 70", stats.TableLiveRows["items"])
+	}
+}
+
+func TestSnapshotSaveLoadRoundTrip(t *testing.T) {
+	eng := newLoadedEngine(t)
+	snap := filepath.Join(t.TempDir(), "golden.msnap")
+	before, err := eng.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	gen, err := eng.Generation()
+	if err != nil {
+		t.Fatalf("Generation: %v", err)
+	}
+	if err := eng.SaveSnapshot(snap); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	info, err := os.Stat(snap)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("snapshot file: %v size=%v", err, info)
+	}
+
+	restored, err := OpenSnapshot(snap)
+	if err != nil {
+		t.Fatalf("OpenSnapshot: %v", err)
+	}
+	defer restored.Close()
+	gen2, err := restored.Generation()
+	if err != nil || gen2 != gen {
+		t.Fatalf("generation = %d, %v; want %d", gen2, err, gen)
+	}
+	after, err := restored.Stats()
+	if err != nil {
+		t.Fatalf("Stats restored: %v", err)
+	}
+	if after.Generation != before.Generation || after.Tables != before.Tables ||
+		after.AppliedBatches != before.AppliedBatches ||
+		!reflect.DeepEqual(after.TableLiveRows, before.TableLiveRows) ||
+		!reflect.DeepEqual(after.TableNames, before.TableNames) {
+		t.Fatalf("stats mismatch: before=%+v after=%+v", before, after)
+	}
+	if after.MemoryUsage == 0 || after.MemoryUsage != after.UniqueMemoryUsage {
+		t.Fatalf("restored memory accounting: %+v", after)
+	}
+
+	for _, name := range []string{"filter", "join", "explain"} {
+		req, err := os.ReadFile(filepath.Join(goldenDir(), name+"_request.json"))
+		if err != nil {
+			t.Fatalf("read request %s: %v", name, err)
+		}
+		want, err := eng.QueryRawJSON(req)
+		if err != nil {
+			t.Fatalf("query %s: %v", name, err)
+		}
+		got, err := restored.QueryRawJSON(req)
+		if err != nil {
+			t.Fatalf("restored query %s: %v", name, err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("query %s mismatch:\n got %s\nwant %s", name, got, want)
+		}
+	}
+
+	// Restored engine accepts writes at the next generation.
+	batch := &Batch{Ops: []BatchOp{{Op: "delete", Key: json.RawMessage(`1`)}}}
+	if err := restored.ApplyBatch("items", batch); err != nil {
+		t.Fatalf("ApplyBatch on restored: %v", err)
+	}
+	gen3, err := restored.Generation()
+	if err != nil || gen3 != gen+1 {
+		t.Fatalf("generation after batch = %d, %v; want %d", gen3, err, gen+1)
+	}
+}
+
+func TestSnapshotErrorMapping(t *testing.T) {
+	eng := newLoadedEngine(t)
+	dir := t.TempDir()
+	if err := eng.SaveSnapshot(""); err == nil {
+		t.Fatal("expected error for empty snapshot path")
+	} else if ee, ok := err.(*EngineError); !ok || ee.Code != CodeInvalidArg {
+		t.Fatalf("empty path error: %v", err)
+	}
+	if err := eng.SaveSnapshot(filepath.Join(dir, "missing", "x.msnap")); err == nil {
+		t.Fatal("expected error for unwritable snapshot path")
+	} else if ee, ok := err.(*EngineError); !ok || ee.Code != CodeIO {
+		t.Fatalf("io path error: %v", err)
+	}
+
+	if _, err := OpenSnapshot(""); err == nil {
+		t.Fatal("expected error for empty path")
+	} else if ee, ok := err.(*EngineError); !ok || ee.Code != CodeInvalidArg {
+		t.Fatalf("empty load path: %v", err)
+	}
+	if _, err := OpenSnapshot(filepath.Join(dir, "nope.msnap")); err == nil {
+		t.Fatal("expected error for missing file")
+	} else if ee, ok := err.(*EngineError); !ok || ee.Code != CodeIO {
+		t.Fatalf("missing file error: %v", err)
+	}
+
+	bad := filepath.Join(dir, "bad.msnap")
+	if err := os.WriteFile(bad, []byte("not a snapshot"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSnapshot(bad); err == nil {
+		t.Fatal("expected error for corrupt snapshot")
+	} else if ee, ok := err.(*EngineError); !ok || ee.Code != CodeSnapshot {
+		t.Fatalf("corrupt snapshot error: %v", err)
+	}
+
+	valid := filepath.Join(dir, "valid.msnap")
+	if err := eng.SaveSnapshot(valid); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncated := filepath.Join(dir, "truncated.msnap")
+	if err := os.WriteFile(truncated, data[:len(data)/2], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSnapshot(truncated); err == nil {
+		t.Fatal("expected error for truncated snapshot")
+	} else if ee, ok := err.(*EngineError); !ok || ee.Code != CodeSnapshot {
+		t.Fatalf("truncated snapshot error: %v", err)
+	}
+	// Corrupt a dictionary byte without fixing the CRC -> checksum mismatch.
+	crcBad := append([]byte(nil), data...)
+	idx := bytes.Index(crcBad, []byte("tag-"))
+	if idx < 0 {
+		t.Fatal("tag string not found in snapshot")
+	}
+	crcBad[idx] = 'T'
+	crcPath := filepath.Join(dir, "crc.msnap")
+	if err := os.WriteFile(crcPath, crcBad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSnapshot(crcPath); err == nil {
+		t.Fatal("expected checksum error")
+	} else if ee, ok := err.(*EngineError); !ok || ee.Code != CodeSnapshot || !strings.Contains(ee.Message, "checksum") {
+		t.Fatalf("checksum error: %v", err)
+	}
+}
+
+func TestSnapshotAfterClose(t *testing.T) {
+	eng, err := New("")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := eng.SaveSnapshot(filepath.Join(t.TempDir(), "x.msnap")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("SaveSnapshot after close: %v", err)
 	}
 }

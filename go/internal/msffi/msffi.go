@@ -113,6 +113,25 @@ static int ms_go_apply_batch(ms_engine_t *e, const char *table, const char *batc
     return rc;
 }
 
+static int ms_go_save_snapshot(ms_engine_t *e, const char *path, char *errbuf, size_t errlen) {
+    int rc = ms_save_snapshot(e, path);
+    if (rc != MS_OK) {
+        ms_go_copy_error(errbuf, errlen);
+    }
+    return rc;
+}
+
+static ms_engine_t *ms_go_engine_new_from_snapshot(const char *path, int *code, char *errbuf, size_t errlen) {
+    ms_engine_t *e = ms_engine_new_from_snapshot(path);
+    if (e == NULL) {
+        *code = ms_last_error_code();
+        ms_go_copy_error(errbuf, errlen);
+    } else {
+        *code = MS_OK;
+    }
+    return e;
+}
+
 static int ms_go_apply_batch_bytes(ms_engine_t *e, const char *table, const char *batch, size_t batchlen, char *errbuf, size_t errlen) {
     char *tmp = (char *)malloc(batchlen + 1);
     if (tmp == NULL) {
@@ -157,6 +176,7 @@ const (
 	CodeIO            = int(C.MS_ERR_IO)
 	CodePanic         = int(C.MS_ERR_PANIC)
 	CodeInternal      = int(C.MS_ERR_INTERNAL)
+	CodeSnapshot      = int(C.MS_ERR_SNAPSHOT)
 )
 
 // ErrClosed is returned by Engine methods after Close has been called.
@@ -440,6 +460,46 @@ func (e *Engine) LoadNDJSON(table, path string) error {
 		return newError(rc, &errBuf)
 	}
 	return nil
+}
+
+// SaveSnapshot writes the engine's current catalog snapshot (generation,
+// dictionary and all tables) to path in the binary MSNP format.
+func (e *Engine) SaveSnapshot(path string) error {
+	h, unlock, err := e.rlock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	cp, err := cString(path)
+	if err != nil {
+		return err
+	}
+	defer C.free(unsafe.Pointer(cp))
+	var errBuf [errBufSize]C.char
+	rc := C.ms_go_save_snapshot(h, cp, &errBuf[0], errBufSize)
+	if rc != C.MS_OK {
+		return newError(rc, &errBuf)
+	}
+	return nil
+}
+
+// OpenSnapshot loads a binary MSNP snapshot file into a new Engine. The file
+// is fully parsed and verified (magic, version, endianness, schema metadata
+// and CRC32 footer) before the engine is returned, so failures never expose a
+// partially restored engine.
+func OpenSnapshot(path string) (*Engine, error) {
+	cp, err := cString(path)
+	if err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cp))
+	var errBuf [errBufSize]C.char
+	var code C.int
+	h := C.ms_go_engine_new_from_snapshot(cp, &code, &errBuf[0], errBufSize)
+	if h == nil {
+		return nil, newError(code, &errBuf)
+	}
+	return &Engine{handle: h}, nil
 }
 
 // ApplyBatch applies a write batch to a table.

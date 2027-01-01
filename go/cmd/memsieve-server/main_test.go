@@ -212,3 +212,228 @@ func TestParseConfigEnvAndFlags(t *testing.T) {
 		t.Fatal("expected error for invalid env int")
 	}
 }
+
+func startTestServer(t *testing.T, args []string, logs *syncBuffer) (string, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, args, logs, func(addr string) { ready <- addr })
+	}()
+	addr := waitReady(t, ready, errCh)
+	stop := func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Errorf("run returned error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("server did not exit after cancellation")
+		}
+	}
+	return "http://" + addr, stop
+}
+
+func postJSON(t *testing.T, url, body string) (int, []byte) {
+	t.Helper()
+	resp, err := http.Post(url, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	return resp.StatusCode, out
+}
+
+func writeSnapshotFixture(t *testing.T) (dir, schemaPath, dataDir string) {
+	t.Helper()
+	dir = t.TempDir()
+	schemaPath = filepath.Join(dir, "schema.json")
+	if err := os.WriteFile(schemaPath, []byte(testSchema), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dataDir = filepath.Join(dir, "data")
+	if err := os.Mkdir(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ndjson := `{"id":1,"v":1}
+{"id":2,"v":2}
+{"id":3,"v":1}
+`
+	if err := os.WriteFile(filepath.Join(dataDir, "items.ndjson"), []byte(ndjson), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir, schemaPath, dataDir
+}
+
+func TestRunSnapshotSaveAndRestart(t *testing.T) {
+	dir, schemaPath, dataDir := writeSnapshotFixture(t)
+	snap := filepath.Join(dir, "items.msnap")
+	queryReq := `{"table":"items","filters":[{"col":"v","op":"eq","value":2}],"format":"rows"}`
+
+	var logs1 syncBuffer
+	base1, stop1 := startTestServer(t, []string{
+		"--addr", "127.0.0.1:0",
+		"--schema-file", schemaPath,
+		"--data-dir", dataDir,
+		"--save-snapshot", snap,
+	}, &logs1)
+	status1, query1 := postJSON(t, base1+"/v1/query", queryReq)
+	if status1 != 200 {
+		t.Fatalf("query on NDJSON server: %d %s", status1, query1)
+	}
+	_, stats1 := getJSON(t, base1+"/v1/tables/items/stats")
+	stop1()
+
+	info, err := os.Stat(snap)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("snapshot not written: %v", err)
+	}
+	if logs := logs1.String(); !strings.Contains(logs, `"msg":"saved binary snapshot"`) {
+		t.Fatalf("missing save log: %s", logs)
+	}
+
+	var logs2 syncBuffer
+	base2, stop2 := startTestServer(t, []string{
+		"--addr", "127.0.0.1:0",
+		"--snapshot", snap,
+	}, &logs2)
+	defer stop2()
+	status2, query2 := postJSON(t, base2+"/v1/query", queryReq)
+	if status2 != 200 {
+		t.Fatalf("query on snapshot server: %d %s", status2, query2)
+	}
+	if string(query2) != string(query1) {
+		t.Fatalf("query results differ:\n snapshot: %s\n ndjson:   %s", query2, query1)
+	}
+	_, stats2 := getJSON(t, base2+"/v1/tables/items/stats")
+	for _, field := range []string{"rows", "generation", "tables", "table_live_rows"} {
+		if !jsonEqual(stats1[field], stats2[field]) {
+			t.Fatalf("stats field %s differs: ndjson=%v snapshot=%v", field, stats1[field], stats2[field])
+		}
+	}
+	if logs := logs2.String(); !strings.Contains(logs, `"msg":"loaded binary snapshot"`) {
+		t.Fatalf("missing load log: %s", logs)
+	}
+
+	// The restored server accepts writes.
+	batchReq := `{"ops":[{"op":"upsert","row":{"id":4,"v":2}}]}`
+	if status, body := postJSON(t, base2+"/v1/tables/items/rows", batchReq); status != 200 {
+		t.Fatalf("batch on snapshot server: %d %s", status, body)
+	}
+	status3, query3 := postJSON(t, base2+"/v1/query", queryReq)
+	if status3 != 200 {
+		t.Fatalf("query after batch: %d %s", status3, query3)
+	}
+	var resp struct {
+		IDs []uint32 `json:"ids"`
+	}
+	if err := json.Unmarshal(query3, &resp); err != nil {
+		t.Fatalf("decode query: %v", err)
+	}
+	if len(resp.IDs) != 2 {
+		t.Fatalf("expected rows 1 and 3 after upsert, got %v", resp.IDs)
+	}
+}
+
+func jsonEqual(a, b any) bool {
+	ab, err1 := json.Marshal(a)
+	bb, err2 := json.Marshal(b)
+	return err1 == nil && err2 == nil && string(ab) == string(bb)
+}
+
+func TestRunSnapshotSaveOnly(t *testing.T) {
+	dir, schemaPath, dataDir := writeSnapshotFixture(t)
+	snap := filepath.Join(dir, "only.msnap")
+	var logs syncBuffer
+	if err := run(context.Background(), []string{
+		"--schema-file", schemaPath,
+		"--data-dir", dataDir,
+		"--save-snapshot", snap,
+		"--save-snapshot-only",
+	}, &logs, nil); err != nil {
+		t.Fatalf("run save-snapshot-only: %v", err)
+	}
+	if info, err := os.Stat(snap); err != nil || info.Size() == 0 {
+		t.Fatalf("snapshot missing: %v", err)
+	}
+	if !strings.Contains(logs.String(), "save-snapshot-only") {
+		t.Fatalf("missing exit log: %s", logs.String())
+	}
+	// The file written by save-snapshot-only loads into a new server.
+	var logs2 syncBuffer
+	base, stop := startTestServer(t, []string{"--addr", "127.0.0.1:0", "--snapshot", snap}, &logs2)
+	defer stop()
+	status, stats := getJSON(t, base+"/v1/tables/items/stats")
+	if status != 200 || stats["rows"].(float64) != 3 {
+		t.Fatalf("stats from save-only snapshot: %d %v", status, stats)
+	}
+}
+
+func TestRunSnapshotStartupErrors(t *testing.T) {
+	dir := t.TempDir()
+	var logs syncBuffer
+	missing := filepath.Join(dir, "missing.msnap")
+	if err := run(context.Background(), []string{"--addr", "127.0.0.1:0", "--snapshot", missing}, &logs, nil); err == nil {
+		t.Fatal("expected error for missing snapshot")
+	} else if !strings.Contains(err.Error(), "snapshot") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	corrupt := filepath.Join(dir, "corrupt.msnap")
+	if err := os.WriteFile(corrupt, []byte("not a snapshot"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(context.Background(), []string{"--addr", "127.0.0.1:0", "--snapshot", corrupt}, &logs, nil); err == nil {
+		t.Fatal("expected error for corrupt snapshot")
+	} else if !strings.Contains(err.Error(), "snapshot") || !strings.Contains(err.Error(), "magic") {
+		t.Fatalf("unexpected corrupt error: %v", err)
+	}
+	// Schema/data flags conflict with --snapshot.
+	schemaPath := filepath.Join(dir, "schema.json")
+	if err := os.WriteFile(schemaPath, []byte(testSchema), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(context.Background(), []string{"--snapshot", corrupt, "--schema-file", schemaPath}, &logs, nil); err == nil {
+		t.Fatal("expected conflict error")
+	}
+	if err := run(context.Background(), []string{"--snapshot", corrupt, "--data-dir", dir}, &logs, nil); err == nil {
+		t.Fatal("expected conflict error for data-dir")
+	}
+	if err := run(context.Background(), []string{"--save-snapshot-only"}, &logs, nil); err == nil {
+		t.Fatal("expected error for save-snapshot-only without save-snapshot")
+	}
+}
+
+func TestParseConfigSnapshotFlagsAndEnv(t *testing.T) {
+	t.Setenv("MEMSIERVE_SNAPSHOT", "/env/snap.msnap")
+	t.Setenv("MEMSIERVE_SAVE_SNAPSHOT", "/env/out.msnap")
+	t.Setenv("MEMSIERVE_SAVE_SNAPSHOT_ONLY", "true")
+	var stderr bytes.Buffer
+	cfg, err := parseConfig(nil, &stderr)
+	if err != nil {
+		t.Fatalf("parseConfig env: %v", err)
+	}
+	if cfg.snapshot != "/env/snap.msnap" || cfg.saveSnapshot != "/env/out.msnap" || !cfg.saveSnapshotOnly {
+		t.Fatalf("unexpected snapshot config: %+v", cfg)
+	}
+	cfg, err = parseConfig([]string{
+		"--snapshot", "/flag/snap.msnap",
+		"--save-snapshot", "/flag/out.msnap",
+		"--save-snapshot-only=false",
+	}, &stderr)
+	if err != nil {
+		t.Fatalf("parseConfig flags: %v", err)
+	}
+	if cfg.snapshot != "/flag/snap.msnap" || cfg.saveSnapshot != "/flag/out.msnap" || cfg.saveSnapshotOnly {
+		t.Fatalf("flags should override env: %+v", cfg)
+	}
+	t.Setenv("MEMSIERVE_SAVE_SNAPSHOT_ONLY", "notabool")
+	if _, err := parseConfig(nil, &stderr); err == nil {
+		t.Fatal("expected error for invalid env bool")
+	}
+}

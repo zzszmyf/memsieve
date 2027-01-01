@@ -30,12 +30,15 @@ func main() {
 }
 
 type config struct {
-	addr            string
-	schemaFile      string
-	dataDir         string
-	logLevel        string
-	shutdownTimeout time.Duration
-	server          server.Config
+	addr             string
+	schemaFile       string
+	dataDir          string
+	snapshot         string
+	saveSnapshot     string
+	saveSnapshotOnly bool
+	logLevel         string
+	shutdownTimeout  time.Duration
+	server           server.Config
 }
 
 func envOr(key, def string) string {
@@ -127,12 +130,19 @@ func parseConfig(args []string, stderr io.Writer) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
+	saveOnly, err := envBool("MEMSIERVE_SAVE_SNAPSHOT_ONLY", false)
+	if err != nil {
+		return nil, err
+	}
 	cfg := &config{
-		addr:            envOr("MEMSIERVE_ADDR", ":8080"),
-		schemaFile:      envOr("MEMSIERVE_SCHEMA_FILE", ""),
-		dataDir:         envOr("MEMSIERVE_DATA_DIR", ""),
-		logLevel:        envOr("MEMSIERVE_LOG_LEVEL", "info"),
-		shutdownTimeout: shutdownTimeout,
+		addr:             envOr("MEMSIERVE_ADDR", ":8080"),
+		schemaFile:       envOr("MEMSIERVE_SCHEMA_FILE", ""),
+		dataDir:          envOr("MEMSIERVE_DATA_DIR", ""),
+		snapshot:         envOr("MEMSIERVE_SNAPSHOT", ""),
+		saveSnapshot:     envOr("MEMSIERVE_SAVE_SNAPSHOT", ""),
+		saveSnapshotOnly: saveOnly,
+		logLevel:         envOr("MEMSIERVE_LOG_LEVEL", "info"),
+		shutdownTimeout:  shutdownTimeout,
 		server: server.Config{
 			MaxBodyBytes:         maxBody,
 			MaxLimit:             maxLimit,
@@ -148,6 +158,9 @@ func parseConfig(args []string, stderr io.Writer) (*config, error) {
 	fs.StringVar(&cfg.addr, "addr", cfg.addr, "listen address (env MEMSIERVE_ADDR)")
 	fs.StringVar(&cfg.schemaFile, "schema-file", cfg.schemaFile, "JSON file with table schema(s) applied at startup (env MEMSIERVE_SCHEMA_FILE)")
 	fs.StringVar(&cfg.dataDir, "data-dir", cfg.dataDir, "directory with <table>.ndjson files preloaded at startup (env MEMSIERVE_DATA_DIR)")
+	fs.StringVar(&cfg.snapshot, "snapshot", cfg.snapshot, "load a binary MSNP snapshot at startup instead of --schema-file/--data-dir (env MEMSIERVE_SNAPSHOT)")
+	fs.StringVar(&cfg.saveSnapshot, "save-snapshot", cfg.saveSnapshot, "after startup preload, write a binary MSNP snapshot to this path (env MEMSIERVE_SAVE_SNAPSHOT)")
+	fs.BoolVar(&cfg.saveSnapshotOnly, "save-snapshot-only", cfg.saveSnapshotOnly, "exit after writing --save-snapshot without serving HTTP (env MEMSIERVE_SAVE_SNAPSHOT_ONLY)")
 	fs.StringVar(&cfg.logLevel, "log-level", cfg.logLevel, "log level: debug|info|warn|error (env MEMSIERVE_LOG_LEVEL)")
 	fs.Int64Var(&cfg.server.MaxBodyBytes, "max-body-bytes", cfg.server.MaxBodyBytes, "maximum request body size in bytes (env MEMSIERVE_MAX_BODY_BYTES)")
 	fs.IntVar(&cfg.server.MaxLimit, "max-limit", cfg.server.MaxLimit, "maximum query limit (env MEMSIERVE_MAX_LIMIT)")
@@ -162,6 +175,12 @@ func parseConfig(args []string, stderr io.Writer) (*config, error) {
 	}
 	if fs.NArg() > 0 {
 		return nil, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if cfg.snapshot != "" && (cfg.schemaFile != "" || cfg.dataDir != "") {
+		return nil, fmt.Errorf("--snapshot cannot be combined with --schema-file or --data-dir")
+	}
+	if cfg.saveSnapshotOnly && cfg.saveSnapshot == "" {
+		return nil, fmt.Errorf("--save-snapshot-only requires --save-snapshot")
 	}
 	return cfg, nil
 }
@@ -189,26 +208,72 @@ func run(ctx context.Context, args []string, stderr io.Writer, ready func(addr s
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
 	cfg.server.Logger = logger
 
-	eng, err := msffi.New("")
-	if err != nil {
-		return fmt.Errorf("create engine: %w", err)
+	var eng *msffi.Engine
+	if cfg.snapshot != "" {
+		start := time.Now()
+		eng, err = msffi.OpenSnapshot(cfg.snapshot)
+		if err != nil {
+			return fmt.Errorf("snapshot %s: %w", cfg.snapshot, err)
+		}
+		elapsed := time.Since(start)
+		var rows map[string]int
+		var generation uint64
+		if st, serr := eng.Stats(); serr == nil {
+			rows = st.TableLiveRows
+			generation = st.Generation
+		}
+		logger.Info("loaded binary snapshot",
+			"file", cfg.snapshot,
+			"elapsed", elapsed.String(),
+			"elapsed_ms", elapsed.Milliseconds(),
+			"generation", generation,
+			"rows", rows,
+		)
+	} else {
+		eng, err = msffi.New("")
+		if err != nil {
+			return fmt.Errorf("create engine: %w", err)
+		}
 	}
 	defer func() { _ = eng.Close() }()
 
 	srv := server.New(cfg.server, eng)
-	if cfg.schemaFile != "" {
-		names, err := server.LoadSchemaFile(srv, cfg.schemaFile)
-		if err != nil {
-			return fmt.Errorf("schema-file: %w", err)
+	if cfg.snapshot == "" {
+		if cfg.schemaFile != "" {
+			names, err := server.LoadSchemaFile(srv, cfg.schemaFile)
+			if err != nil {
+				return fmt.Errorf("schema-file: %w", err)
+			}
+			logger.Info("loaded schema file", "file", cfg.schemaFile, "tables", names)
 		}
-		logger.Info("loaded schema file", "file", cfg.schemaFile, "tables", names)
+		if cfg.dataDir != "" {
+			counts, err := server.PreloadDataDir(eng, cfg.dataDir)
+			if err != nil {
+				return fmt.Errorf("data-dir: %w", err)
+			}
+			logger.Info("preloaded NDJSON data", "dir", cfg.dataDir, "rows", counts)
+		}
 	}
-	if cfg.dataDir != "" {
-		counts, err := server.PreloadDataDir(eng, cfg.dataDir)
-		if err != nil {
-			return fmt.Errorf("data-dir: %w", err)
+	if cfg.saveSnapshot != "" {
+		start := time.Now()
+		if err := eng.SaveSnapshot(cfg.saveSnapshot); err != nil {
+			return fmt.Errorf("save-snapshot %s: %w", cfg.saveSnapshot, err)
 		}
-		logger.Info("preloaded NDJSON data", "dir", cfg.dataDir, "rows", counts)
+		elapsed := time.Since(start)
+		var size int64 = -1
+		if st, serr := os.Stat(cfg.saveSnapshot); serr == nil {
+			size = st.Size()
+		}
+		logger.Info("saved binary snapshot",
+			"file", cfg.saveSnapshot,
+			"bytes", size,
+			"elapsed", elapsed.String(),
+			"elapsed_ms", elapsed.Milliseconds(),
+		)
+	}
+	if cfg.saveSnapshotOnly {
+		logger.Info("save-snapshot-only complete, exiting before serving")
+		return nil
 	}
 
 	ln, err := net.Listen("tcp", cfg.addr)
