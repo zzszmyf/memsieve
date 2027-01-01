@@ -1,0 +1,157 @@
+# memsieve-core API notes (owned by the Rust core)
+
+This file documents the JSON wire formats and behavioural decisions owned by
+`crates/memsieve-core`. The docs agent can link or copy this into `docs/api.md`.
+
+## Schema JSON (`TableSchema`)
+
+```json
+{
+  "name": "items",
+  "columns": [
+    {"name": "id", "type": "u64"},
+    {"name": "campaign_id", "type": "u32"},
+    {"name": "status", "type": "u32"},
+    {"name": "bid", "type": "u64"},
+    {"name": "tag", "type": "tag32"},
+    {"name": "score", "type": "f64"}
+  ],
+  "primary_key": ["id"],
+  "cluster_keys": [
+    {"hash_columns": ["campaign_id"], "cluster_columns": ["bid"], "reversed": false}
+  ],
+  "bitmap_columns": ["status", "tag"]
+}
+```
+
+- Types: `u32`, `u64`, `i64`, `f64`, `bool`, `tag32` (case-insensitive variants
+  such as `U32` are accepted on deserialization).
+- `primary_key` accepts a string or array; exactly one primary key with 1..N
+  columns is required.
+- `cluster_keys` and `bitmap_columns` default to empty. Bitmap-indexed columns
+  are explicit (not inferred).
+- All column types are allowed in keys. `f64` keys/ordering/equality use total
+  order (`f64::total_cmp` bits): `-0.0 != +0.0`, all NaN compare equal.
+- `Tag32` values are append-only dictionary ids per engine; dictionaries are
+  shared by tables/snapshots and ids never change.
+
+## Query request JSON (`QueryRequest`)
+
+```json
+{
+  "table": "items",
+  "filters": [
+    {"col": "status", "op": "eq", "value": 1},
+    {"col": "region", "op": "in", "value": [3, 7, 9]},
+    {"col": "bid", "op": "range", "value": [100, 500], "include_lo": true, "include_hi": false},
+    {"col": "tag", "op": "eq", "value": "sports"},
+    {"col": ["campaign_id"], "op": "eq", "value": [3]}
+  ],
+  "join": {
+    "table": "campaigns",
+    "on": {"items.campaign_id": "campaigns.id"},
+    "kind": "inner",
+    "filters": [{"col": "active", "op": "eq", "value": true}]
+  },
+  "select": ["items.id", "items.bid", "campaigns.name"],
+  "limit": 100,
+  "offset": 0,
+  "explain": true,
+  "format": "rows"
+}
+```
+
+- `op`: `eq`, `neq`, `in`, `range`.
+- `range` takes `"value": [lo, hi]`; either bound may be `null` (unbounded).
+  Defaults: `include_lo = include_hi = true`.
+- `col` is a string, or an array of strings for composite key equality
+  (`{"col": ["k1", "k2"], "op": "eq", "value": [v1, v2]}`). Composite equality
+  uses the primary hash index when it covers the full primary key, the cluster
+  index when it covers a cluster hash key, and falls back to residual otherwise.
+- `join.on` maps local column references to remote columns; the remote columns
+  must be exactly the remote primary key (composite keys use multiple entries).
+  `kind`: `inner` (default) or `left`. Remote filters are applied to matched
+  remote rows. `left` projects unmatched/rejected remote columns as JSON `null`.
+- `select`: qualified (`table.col`) or unqualified (local) column references.
+- `format`: `ids` (default, fast path returning local row ids only) or `rows`.
+- `Tag32` filter literals are strings resolved against the dictionary (numeric
+  ids also accepted). Unknown tag strings produce a structured error.
+
+## Query response JSON (`QueryResult`)
+
+```json
+{"ids": [1, 2, 3], "rows": [{"items.id": 1, "campaigns.name": "camp-a"}], "explain": {"...": "..."}}
+```
+
+- `ids`: matching local row ids after offset/limit, sorted ascending.
+- `rows`: present only for `"format": "rows"`; keys are the exact `select`
+  expressions; remote columns are `null` for unmatched left rows.
+- `explain`: present only when `"explain": true`.
+
+## Explain JSON schema (`Explain`)
+
+```json
+{
+  "table": "items",
+  "driver": {"pred": "status = 1", "index": "bitmap", "est_cardinality": 250000},
+  "predicates": [
+    {"pred": "status = 1", "index": "bitmap", "est_cardinality": 250000},
+    {"pred": "bid >= 100 AND bid <= 500", "index": "bitmap", "est_cardinality": 400000},
+    {"pred": "delta != 0", "index": null, "est_cardinality": 1000000}
+  ],
+  "final_estimate": 250000,
+  "join": {
+    "table": "campaigns",
+    "kind": "inner",
+    "on": ["items.campaign_id = campaigns.id"],
+    "filters": ["active = true"],
+    "key_types_match": true
+  }
+}
+```
+
+- `driver`: the indexed predicate with the smallest estimate (`null` when no
+  predicate uses an index, e.g. empty filters); `index` labels are `bitmap`,
+  `primary_hash`, `cluster`.
+- `predicates`: in original filter order; `index` is `null` for residual
+  predicates; `est_cardinality` is the per-predicate estimate (exact posting
+  cardinality for bitmap eq/range, sum of distinct value cardinalities for
+  bitmap in, group size for cluster prefix, 1 for primary key, live row count
+  for residual).
+- `final_estimate`: driver estimate, or live row count for full scans.
+- `join`: `null` when no join; `on` lists the equality pairs, `filters` the
+  remote filter descriptions, `key_types_match` is validated by the planner.
+
+## Semantics and trade-offs
+
+- Driver selection: smallest estimate among indexed predicates, earliest filter
+  on ties. Indexed predicates are intersected in ascending estimate order
+  (short-circuit on empty). Residual predicates are evaluated last on candidate
+  rows only (never on the whole table unless there are no indexed predicates).
+- Offset/limit: applied after filtering and joining. As a pushdown, when there
+  is no join the candidate scan stops as soon as `offset + limit` matches are
+  collected (normalized output is sorted by `RowId`). With a join, offset/limit
+  are applied after the probe so `inner` drops and `left` null rows are counted
+  correctly.
+- `neq` and equality/range on non-indexed columns are residual.
+- `WriteBatch`: operations apply in order; duplicate keys are last-wins;
+  deleting a missing key is a no-op and not counted. A failing operation leaves
+  the table unchanged (previous operations in the batch stay applied); bitmap
+  sorted arrays are rebuilt once at the end of apply.
+- `RowStore`: dense `RowId`s; deleted slots go on a LIFO free list and are
+  reused by the next insert; v1 snapshots clone the store, so an older snapshot
+  never observes a recycled id. `get_value` returns a copyable `ValueRef`
+  without allocating; `CHUNK_SIZE = 8192` documents the future chunk boundary.
+- `PrimaryIndex`: composite keys encoded as fixed-width sortable bytes; keys up
+  to 32 bytes inline in `EncodedKey`; lookup allocates nothing for keys up to
+  64 bytes.
+- `ClusterIndex`: `BTreeMap<Vec<u8>, BTreeSet<RowId>>`; O(log n) insert/erase,
+  stable `RowId` tie-break, reversed cluster ordering via complemented bytes.
+- `BitmapIndex`: posting lists updated eagerly; sorted `(sort_key, RowId)`
+  array marked dirty and rebuilt in batch; dirty indexes transparently fall
+  back to scanning distinct values for range/stats. Measured footprint for 1M
+  rows / 10k distinct values: ~20.2 MiB (sorted array ~12 MiB, roaring postings
+  ~5 MiB, map ~3 MiB). Run `cargo test -p memsieve-core -- --ignored` to
+  reproduce.
+- Join benchmark placeholder: criterion filter+join benches on 1M rows are
+  tracked in issue #20 and live outside `memsieve-core`.

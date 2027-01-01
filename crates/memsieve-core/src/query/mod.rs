@@ -8,6 +8,8 @@ pub mod predicate;
 #[cfg(test)]
 mod join_tests;
 #[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
 mod tests;
 
 pub use exec::{

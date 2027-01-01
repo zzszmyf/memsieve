@@ -288,18 +288,46 @@ pub fn execute_with_scratch(
             .map(|p| &p.compiled)
             .collect();
         let keep = |row: RowId| residual.iter().all(|c| c.eval_row(local.store(), row));
-        let matched: Vec<RowId> = match &candidate {
-            Some(bm) => {
-                if bm.is_empty() {
-                    Vec::new()
-                } else if residual.is_empty() {
-                    bm.iter().collect()
+        // Limit pushdown: without a join, candidates are scanned in ascending
+        // RowId order (the normalized output order), so we can stop early once
+        // `offset + limit` matches have been collected. With a join, offset and
+        // limit are applied after probing because inner joins drop rows and
+        // left joins keep unmatched rows with null remote columns.
+        let target = if plan.join.is_none() {
+            query.limit.map(|l| query.offset.saturating_add(l))
+        } else {
+            None
+        };
+        let mut matched: Vec<RowId> = Vec::new();
+        let consider = |matched: &mut Vec<RowId>, row: RowId| -> bool {
+            matched.push(row);
+            target == Some(matched.len())
+        };
+        match &candidate {
+            Some(bm) if !bm.is_empty() => {
+                if residual.is_empty() {
+                    for row in bm.iter() {
+                        if consider(&mut matched, row) {
+                            break;
+                        }
+                    }
                 } else {
-                    bm.iter().filter(|&r| keep(r)).collect()
+                    for row in bm.iter() {
+                        if keep(row) && consider(&mut matched, row) {
+                            break;
+                        }
+                    }
                 }
             }
-            None => local.store().iter_live().filter(|&r| keep(r)).collect(),
-        };
+            Some(_) => {}
+            None => {
+                for row in local.store().iter_live() {
+                    if keep(row) && consider(&mut matched, row) {
+                        break;
+                    }
+                }
+            }
+        }
         scratch.rows.extend_from_slice(&matched);
         let all_pairs: Vec<(RowId, Option<RowId>)> = if let Some(join) = &plan.join {
             super::join::execute_join(local, remote, &plan, &scratch.rows, join)?
