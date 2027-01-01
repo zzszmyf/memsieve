@@ -1,4 +1,7 @@
 //! Foreign-key lookup join specification, validation and execution.
+//!
+//! Benchmark placeholder: criterion filter+join benchmarks for 1M items are
+//! tracked in issue #20; `memsieve-core` does not include benches itself.
 
 use super::plan::{JoinPlan, Plan};
 use super::predicate::{CompiledPredicate, FilterRequest, Predicate};
