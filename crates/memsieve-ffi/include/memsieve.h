@@ -66,6 +66,12 @@ typedef enum ms_error_code {
    * an internal serialization failure).
    */
   MS_ERR_INTERNAL = 11,
+  /**
+   * A snapshot file had bad magic, an unsupported version/endianness, was
+   * truncated/corrupt or failed its checksum. Schema mismatches use
+   * `MS_ERR_SCHEMA`; file I/O failures use `MS_ERR_IO`.
+   */
+  MS_ERR_SNAPSHOT = 12,
 } ms_error_code;
 
 /**
@@ -123,6 +129,22 @@ uint64_t ms_engine_generation(struct ms_engine_t *engine);
 struct ms_engine_t *ms_engine_new(const char *schema_json);
 
 /**
+ * Creates a new engine handle from a binary `MSNP` snapshot file.
+ *
+ * Returns a heap handle owning the restored catalog (generation, dictionary
+ * and all tables) on success, or `NULL` on failure with the thread-local
+ * last error set. Errors: `MS_ERR_INVALID_ARG` for null/empty path,
+ * `MS_ERR_IO` for file-system failures, `MS_ERR_SCHEMA` for embedded schema
+ * mismatches, `MS_ERR_SNAPSHOT` for bad magic/version/endianness, truncation,
+ * corruption or checksum mismatch. The file is fully parsed and verified
+ * before the handle is returned, so no partially loaded engine is exposed.
+ *
+ * # Safety
+ * `path` must be null or a valid NUL-terminated UTF-8 string.
+ */
+struct ms_engine_t *ms_engine_new_from_snapshot(const char *path);
+
+/**
  * Returns the thread-local last error message.
  *
  * The returned pointer is borrowed and valid until the next `ms_*` call on
@@ -159,6 +181,21 @@ int ms_load_ndjson(struct ms_engine_t *engine, const char *table, const char *pa
  * string.
  */
 char *ms_query_json(struct ms_engine_t *engine, const char *req_json);
+
+/**
+ * Saves the engine's current catalog snapshot (generation, dictionary and
+ * all tables) to `path` in the binary `MSNP` format.
+ *
+ * On success the file is written atomically (temporary sibling + rename) and
+ * `MS_OK` is returned. Errors: `MS_ERR_INVALID_ARG` for null/empty path,
+ * `MS_ERR_IO` for file-system failures, `MS_ERR_SCHEMA` for schema
+ * serialization problems, `MS_ERR_SNAPSHOT` for format/write failures.
+ *
+ * # Safety
+ * `engine` must be a live handle; `path` must be a NUL-terminated UTF-8
+ * string.
+ */
+int ms_save_snapshot(struct ms_engine_t *engine, const char *path);
 
 /**
  * Returns engine statistics as a heap-allocated JSON string.

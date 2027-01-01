@@ -494,3 +494,131 @@ fn engine_generation_is_cheap_and_tracks_mutations() {
         ms_engine_free(e);
     }
 }
+
+#[test]
+fn snapshot_save_load_round_trip_and_error_codes() {
+    let dir = std::env::temp_dir().join(format!(
+        "memsieve-ffi-snap-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("golden.msnap");
+    let snap_c = CString::new(snap.to_str().unwrap()).unwrap();
+    let missing = cstr(dir.join("missing.msnap").to_str().unwrap());
+    let bad = dir.join("bad.msnap");
+    std::fs::write(&bad, b"not a snapshot").unwrap();
+    let bad_c = CString::new(bad.to_str().unwrap()).unwrap();
+
+    let items = cstr("items");
+    let campaigns = cstr("campaigns");
+    let campaigns_schema = cstr(CAMPAIGNS_SCHEMA);
+    unsafe {
+        let e = new_engine(ITEMS_SCHEMA);
+        assert_eq!(ms_table_create(e, campaigns_schema.as_ptr()), 0);
+        assert_eq!(
+            ms_load_ndjson(e, items.as_ptr(), golden_path("items.ndjson").as_ptr()),
+            0
+        );
+        assert_eq!(
+            ms_load_ndjson(
+                e,
+                campaigns.as_ptr(),
+                golden_path("campaigns.ndjson").as_ptr()
+            ),
+            0
+        );
+        let before_stats = take_string(ms_stats_json(e));
+        let before_gen = ms_engine_generation(e);
+
+        assert_eq!(ms_save_snapshot(e, snap_c.as_ptr()), 0);
+        assert!(std::fs::metadata(&snap).unwrap().len() > 0);
+
+        let loaded = ms_engine_new_from_snapshot(snap_c.as_ptr());
+        assert!(!loaded.is_null(), "load failed: {}", last_error());
+        assert_eq!(ms_engine_generation(loaded), before_gen);
+        let before_v: Value = serde_json::from_str(&before_stats).unwrap();
+        let after_v: Value = serde_json::from_str(&take_string(ms_stats_json(loaded))).unwrap();
+        for field in [
+            "generation",
+            "tables",
+            "table_names",
+            "table_live_rows",
+            "applied_batches",
+            "live_snapshots",
+            "stale_snapshots",
+        ] {
+            assert_eq!(after_v[field], before_v[field], "stats field {field}");
+        }
+        assert!(after_v["memory_usage"].as_u64().unwrap() > 0);
+        assert_eq!(after_v["memory_usage"], after_v["unique_memory_usage"]);
+        for name in ["filter", "join", "explain"] {
+            let req =
+                std::fs::read_to_string(golden_dir().join(format!("{name}_request.json"))).unwrap();
+            let req_c = cstr(&req);
+            let want = take_string(ms_query_json(e, req_c.as_ptr()));
+            let got = take_string(ms_query_json(loaded, req_c.as_ptr()));
+            assert_eq!(got, want, "snapshot query mismatch for {name}");
+        }
+        // Restored engine is fully writable.
+        let batch = cstr(
+            r#"{"ops":[{"op":"delete","key":1},{"op":"upsert","row":{"id":999,"campaign_id":0,"status":1,"region":1,"bid":1,"tag":"tag-28","score":0.5}}]}"#,
+        );
+        assert_eq!(ms_apply_batch(loaded, items.as_ptr(), batch.as_ptr()), 0);
+        assert_eq!(ms_engine_generation(loaded), before_gen + 1);
+
+        // Save error paths.
+        assert_eq!(
+            ms_save_snapshot(std::ptr::null_mut(), snap_c.as_ptr()),
+            ms_error_code::MS_ERR_INVALID_ARG as i32
+        );
+        assert_eq!(
+            ms_save_snapshot(e, std::ptr::null()),
+            ms_error_code::MS_ERR_INVALID_ARG as i32
+        );
+        assert_eq!(
+            ms_save_snapshot(e, cstr("").as_ptr()),
+            ms_error_code::MS_ERR_INVALID_ARG as i32
+        );
+        let missing_dir = cstr("/nonexistent/memsieve/dir/x.msnap");
+        assert_eq!(
+            ms_save_snapshot(e, missing_dir.as_ptr()),
+            ms_error_code::MS_ERR_IO as i32
+        );
+        assert_eq!(last_code(), ms_error_code::MS_ERR_IO as i32);
+
+        // Load error paths.
+        assert!(ms_engine_new_from_snapshot(std::ptr::null()).is_null());
+        assert_eq!(last_code(), ms_error_code::MS_ERR_INVALID_ARG as i32);
+        assert!(ms_engine_new_from_snapshot(cstr("").as_ptr()).is_null());
+        assert_eq!(last_code(), ms_error_code::MS_ERR_INVALID_ARG as i32);
+        assert!(ms_engine_new_from_snapshot(missing.as_ptr()).is_null());
+        assert_eq!(last_code(), ms_error_code::MS_ERR_IO as i32);
+        assert!(ms_engine_new_from_snapshot(bad_c.as_ptr()).is_null());
+        assert_eq!(last_code(), ms_error_code::MS_ERR_SNAPSHOT as i32);
+        assert!(last_error().contains("magic"), "{}", last_error());
+
+        // Truncated and wrong-version files use MS_ERR_SNAPSHOT too.
+        let mut bytes = std::fs::read(&snap).unwrap();
+        bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
+        let version_path = dir.join("bad-version.msnap");
+        std::fs::write(&version_path, &bytes).unwrap();
+        let version_c = CString::new(version_path.to_str().unwrap()).unwrap();
+        assert!(ms_engine_new_from_snapshot(version_c.as_ptr()).is_null());
+        assert_eq!(last_code(), ms_error_code::MS_ERR_SNAPSHOT as i32);
+        assert!(last_error().contains("version"), "{}", last_error());
+
+        let trunc_path = dir.join("trunc.msnap");
+        std::fs::write(&trunc_path, &bytes[..20]).unwrap();
+        let trunc_c = CString::new(trunc_path.to_str().unwrap()).unwrap();
+        assert!(ms_engine_new_from_snapshot(trunc_c.as_ptr()).is_null());
+        assert_eq!(last_code(), ms_error_code::MS_ERR_SNAPSHOT as i32);
+
+        ms_engine_free(loaded);
+        ms_engine_free(e);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

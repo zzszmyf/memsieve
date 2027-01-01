@@ -79,6 +79,37 @@ int main(int argc, char **argv) {
     CHECK(ms_load_ndjson(e, "missing", ndjson_path) == MS_ERR_TABLE_NOT_FOUND);
     ms_string_free(NULL);
 
+    /* Binary snapshot: save from one engine and restore into a fresh one. */
+    char snap_path[1024];
+    snprintf(snap_path, sizeof(snap_path), "%s.snap", ndjson_path);
+    CHECK(ms_save_snapshot(e, snap_path) == MS_OK);
+    CHECK(ms_save_snapshot(NULL, snap_path) == MS_ERR_INVALID_ARG);
+    CHECK(ms_save_snapshot(e, "") == MS_ERR_INVALID_ARG);
+    ms_engine_t *restored = ms_engine_new_from_snapshot(snap_path);
+    CHECK(restored != NULL);
+    char *restored_resp = ms_query_json(
+        restored, "{\"table\":\"t\",\"filters\":[{\"col\":\"id\",\"op\":\"eq\",\"value\":2}]}");
+    CHECK(restored_resp != NULL);
+    CHECK(strstr(restored_resp, "\"ids\":[1]") != NULL);
+    ms_string_free(restored_resp);
+    /* Generation and batch state round-trip. */
+    CHECK(ms_engine_generation(restored) == ms_engine_generation(e));
+    char *restored_stats = ms_stats_json(restored);
+    CHECK(restored_stats != NULL);
+    CHECK(strstr(restored_stats, "\"table_live_rows\":{\"t\":3}") != NULL);
+    CHECK(strstr(restored_stats, "\"generation\":3") != NULL);
+    ms_string_free(restored_stats);
+    CHECK(ms_apply_batch(restored, "t",
+                         "{\"ops\":[{\"op\":\"delete\",\"key\":2}]}") == MS_OK);
+    CHECK(ms_engine_generation(restored) == 4);
+    ms_engine_free(restored);
+    CHECK(ms_engine_new_from_snapshot(NULL) == NULL);
+    CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+    const char *bad_snap = "/nonexistent/memsieve/missing.snap";
+    CHECK(ms_engine_new_from_snapshot(bad_snap) == NULL);
+    CHECK(ms_last_error_code() == MS_ERR_IO);
+    remove(snap_path);
+
     ms_engine_free(e);
     ms_engine_free(NULL);
 

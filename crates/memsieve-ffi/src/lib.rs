@@ -23,6 +23,7 @@ use memsieve_core::engine::{Engine, LoadEngineError};
 use memsieve_core::loader::LoadError;
 use memsieve_core::query::QueryError;
 use memsieve_core::schema::{ColumnType, TableSchema};
+use memsieve_core::snapshot::SnapshotError;
 use memsieve_core::value::{Dictionary, Value};
 use memsieve_core::EngineError;
 use serde::Deserialize;
@@ -66,6 +67,10 @@ pub enum ms_error_code {
     /// Unexpected internal error (e.g. an interior NUL in a result string or
     /// an internal serialization failure).
     MS_ERR_INTERNAL = 11,
+    /// A snapshot file had bad magic, an unsupported version/endianness, was
+    /// truncated/corrupt or failed its checksum. Schema mismatches use
+    /// `MS_ERR_SCHEMA`; file I/O failures use `MS_ERR_IO`.
+    MS_ERR_SNAPSHOT = 12,
 }
 
 /// Opaque engine handle. Create with [`ms_engine_new`], destroy with
@@ -210,6 +215,19 @@ fn map_load_error(e: &LoadEngineError) -> (c_int, String) {
         LoadEngineError::TableNotFound(_) => ms_error_code::MS_ERR_TABLE_NOT_FOUND,
         LoadEngineError::Load(LoadError::Io(_)) => ms_error_code::MS_ERR_IO,
         LoadEngineError::Load(LoadError::Line { .. }) => ms_error_code::MS_ERR_LOAD,
+    };
+    (code(c), e.to_string())
+}
+
+fn map_snapshot_error(e: &SnapshotError) -> (c_int, String) {
+    let c = match e {
+        SnapshotError::Io(_) => ms_error_code::MS_ERR_IO,
+        SnapshotError::Schema(_) => ms_error_code::MS_ERR_SCHEMA,
+        SnapshotError::BadMagic
+        | SnapshotError::UnsupportedVersion(_)
+        | SnapshotError::BadEndianness(_)
+        | SnapshotError::Corrupt(_)
+        | SnapshotError::ChecksumMismatch { .. } => ms_error_code::MS_ERR_SNAPSHOT,
     };
     (code(c), e.to_string())
 }
@@ -578,6 +596,84 @@ pub unsafe extern "C" fn ms_load_ndjson(
         match load_ndjson_impl(engine, table, path) {
             Ok(c) => c,
             Err(e) => fail(e),
+        }
+    })
+}
+
+fn save_snapshot_impl(
+    engine_ptr: *mut ms_engine_t,
+    path: *const c_char,
+) -> Result<c_int, (c_int, String)> {
+    let engine = unsafe { engine_ref(engine_ptr)? };
+    let path_str = unsafe { input_str(path, "path")? };
+    if path_str.is_empty() {
+        return Err(err(
+            ms_error_code::MS_ERR_INVALID_ARG,
+            "path must not be empty",
+        ));
+    }
+    engine
+        .save_snapshot(Path::new(path_str))
+        .map(|_| OK)
+        .map_err(|e| map_snapshot_error(&e))
+}
+
+/// Saves the engine's current catalog snapshot (generation, dictionary and
+/// all tables) to `path` in the binary `MSNP` format.
+///
+/// On success the file is written atomically (temporary sibling + rename) and
+/// `MS_OK` is returned. Errors: `MS_ERR_INVALID_ARG` for null/empty path,
+/// `MS_ERR_IO` for file-system failures, `MS_ERR_SCHEMA` for schema
+/// serialization problems, `MS_ERR_SNAPSHOT` for format/write failures.
+///
+/// # Safety
+/// `engine` must be a live handle; `path` must be a NUL-terminated UTF-8
+/// string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_save_snapshot(engine: *mut ms_engine_t, path: *const c_char) -> c_int {
+    catch_code(|| {
+        clear_error();
+        match save_snapshot_impl(engine, path) {
+            Ok(c) => c,
+            Err(e) => fail(e),
+        }
+    })
+}
+
+fn new_from_snapshot_impl(path: *const c_char) -> Result<*mut ms_engine_t, (c_int, String)> {
+    let path_str = unsafe { input_str(path, "path")? };
+    if path_str.is_empty() {
+        return Err(err(
+            ms_error_code::MS_ERR_INVALID_ARG,
+            "path must not be empty",
+        ));
+    }
+    let engine = Engine::load_snapshot(Path::new(path_str)).map_err(|e| map_snapshot_error(&e))?;
+    Ok(Box::into_raw(Box::new(ms_engine_t { engine })))
+}
+
+/// Creates a new engine handle from a binary `MSNP` snapshot file.
+///
+/// Returns a heap handle owning the restored catalog (generation, dictionary
+/// and all tables) on success, or `NULL` on failure with the thread-local
+/// last error set. Errors: `MS_ERR_INVALID_ARG` for null/empty path,
+/// `MS_ERR_IO` for file-system failures, `MS_ERR_SCHEMA` for embedded schema
+/// mismatches, `MS_ERR_SNAPSHOT` for bad magic/version/endianness, truncation,
+/// corruption or checksum mismatch. The file is fully parsed and verified
+/// before the handle is returned, so no partially loaded engine is exposed.
+///
+/// # Safety
+/// `path` must be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ms_engine_new_from_snapshot(path: *const c_char) -> *mut ms_engine_t {
+    catch_ptr(|| {
+        clear_error();
+        match new_from_snapshot_impl(path) {
+            Ok(p) => p,
+            Err(e) => {
+                fail(e);
+                ptr::null_mut()
+            }
         }
     })
 }
