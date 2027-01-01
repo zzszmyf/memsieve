@@ -63,3 +63,40 @@ and copied to `dist/include/memsieve.h` by `scripts/build-ffi.sh`. `dist/` is
 gitignored for binaries.
 
 Toolchain: Rust stable, Go 1.22+, C toolchain (for cgo / linking the Rust static lib).
+
+## Building Go with cgo (Rust FFI prerequisites)
+
+The Go packages link the staged Rust static archive via cgo:
+
+- C header: `dist/include/memsieve.h`
+- Static library: `dist/lib/libmemsieve_ffi.a` (default; linked statically so no
+  runtime loader path is needed)
+
+Build/stage the library before any `go build`/`go test`:
+
+```sh
+make ffi-build      # cargo build -p memsieve-ffi --release + stage dist/
+make go-build       # go build ./...
+make go-test        # go test -race ./... (depends on ffi-build)
+```
+
+The `#cgo` directives in `go/internal/msffi` point at
+`${SRCDIR}/../../../dist/include` and `${SRCDIR}/../../../dist/lib/libmemsieve_ffi.a`.
+To link a library and header staged elsewhere, set `MS_LIB_DIR` when staging
+(`scripts/build-ffi.sh` copies the artifacts to `dist/`) or override the linker
+flags for the build with Go's standard cgo environment, for example:
+
+```sh
+CGO_CFLAGS="-I/path/to/include" \
+CGO_LDFLAGS="-L/path/to/lib /path/to/lib/libmemsieve_ffi.a" \
+  go test ./...
+```
+
+`scripts/build-ffi.sh` can also cross-compile for `x86_64-unknown-linux-gnu`
+(requires zig + cargo-zigbuild or Docker; see the script header). The shared
+library (`libmemsieve_ffi.dylib`/`.so`) is staged for non-Go consumers; macOS
+release builds set `strip = "none"` to avoid an ld string-pool alignment bug
+when linking against the dylib.
+
+HTTP service quickstart, endpoints and curl examples are documented in
+[`docs/api.md`](docs/api.md).

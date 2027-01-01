@@ -19,7 +19,7 @@ lint:
 	cargo clippy --workspace --all-targets -- -D warnings
 	cd go && go vet ./...
 
-go-build:
+go-build: ffi-build
 	cd go && go build ./...
 
 # Build memsieve-ffi (release) and stage dist/include + dist/lib.
