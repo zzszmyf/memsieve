@@ -10,6 +10,7 @@ pub mod column;
 pub mod gen;
 pub mod index;
 pub mod loader;
+pub mod query;
 pub mod schema;
 pub mod store;
 pub mod table;
