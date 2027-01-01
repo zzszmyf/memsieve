@@ -191,6 +191,22 @@ func TestParseConfigEnvAndFlags(t *testing.T) {
 	if _, err := parseConfig([]string{"extra"}, &stderr); err == nil {
 		t.Fatal("expected error for positional args")
 	}
+	t.Setenv("MEMSIERVE_ACCESS_LOG", "true")
+	t.Setenv("MEMSIERVE_STATS_CACHE_TTL", "750ms")
+	cfg, err = parseConfig(nil, &stderr)
+	if err != nil {
+		t.Fatalf("parseConfig access-log: %v", err)
+	}
+	if !cfg.server.AccessLog || cfg.server.StatsCacheTTL != 750*time.Millisecond {
+		t.Fatalf("unexpected access-log config: %+v", cfg.server)
+	}
+	cfg, err = parseConfig([]string{"--access-log=false", "--stats-cache-ttl", "2s"}, &stderr)
+	if err != nil {
+		t.Fatalf("parseConfig flags: %v", err)
+	}
+	if cfg.server.AccessLog || cfg.server.StatsCacheTTL != 2*time.Second {
+		t.Fatalf("flags should override env: %+v", cfg.server)
+	}
 	t.Setenv("MEMSIERVE_MAX_LIMIT", "notanumber")
 	if _, err := parseConfig(nil, &stderr); err == nil {
 		t.Fatal("expected error for invalid env int")

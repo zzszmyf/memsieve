@@ -4,6 +4,7 @@
 package server
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -31,9 +32,9 @@ import (
 type Engine interface {
 	CreateTable(schemaJSON string) error
 	LoadNDJSON(table, path string) error
-	ApplyBatch(table string, batch *msffi.Batch) error
-	Query(req *msffi.QueryRequest) (*msffi.QueryResponse, error)
-	QueryJSON(reqJSON []byte) (*msffi.QueryResponse, error)
+	ApplyBatchJSON(table string, batchJSON []byte) error
+	QueryRawJSON(reqJSON []byte) ([]byte, error)
+	Generation() (uint64, error)
 	Stats() (*msffi.TableStats, error)
 }
 
@@ -50,6 +51,13 @@ type Config struct {
 	MaxConcurrentQueries int
 	// Gzip enables gzip response compression when Accept-Encoding allows it.
 	Gzip bool
+	// AccessLog logs every request at info level. When false (default),
+	// per-request access logs are emitted at debug level only, so they are
+	// off at the default info log level.
+	AccessLog bool
+	// StatsCacheTTL bounds how often /metrics recomputes engine stats gauges
+	// (default 5s). Batch/query paths never call Stats.
+	StatsCacheTTL time.Duration
 	// Logger receives structured request/error logs; nil discards logs.
 	Logger *slog.Logger
 	// BeforeQuery is an optional test hook invoked in the query worker
@@ -65,6 +73,7 @@ func DefaultConfig() Config {
 		QueryTimeout:         5 * time.Second,
 		MaxConcurrentQueries: 64,
 		Gzip:                 true,
+		StatsCacheTTL:        5 * time.Second,
 	}
 }
 
@@ -80,6 +89,9 @@ func (c *Config) normalize() {
 	}
 	if c.MaxConcurrentQueries <= 0 {
 		c.MaxConcurrentQueries = 64
+	}
+	if c.StatsCacheTTL <= 0 {
+		c.StatsCacheTTL = 5 * time.Second
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -108,18 +120,110 @@ type errorDetail struct {
 	Message string `json:"message"`
 }
 
-// metrics bundles the Prometheus collectors owned by one Server.
-type metrics struct {
-	registry   *prometheus.Registry
-	requests   *prometheus.CounterVec
-	duration   *prometheus.HistogramVec
-	queryRows  prometheus.Histogram
-	batchRows  prometheus.Counter
-	generation prometheus.Gauge
-	liveSnaps  prometheus.Gauge
+// engineStatsCollector exports engine generation and live-snapshot gauges.
+// Generation is updated cheaply from mutating paths (via O(1) FFI calls),
+// while the full Stats() snapshot (which may be O(N) at large row counts) is
+// refreshed at most once per ttl during /metrics scrapes and cached in
+// between. This keeps Stats() off the batch/query hot paths.
+type engineStatsCollector struct {
+	engine Engine
+	ttl    time.Duration
+	now    func() time.Time
+
+	genDesc  *prometheus.Desc
+	liveDesc *prometheus.Desc
+
+	mu            sync.Mutex
+	last          time.Time
+	generation    uint64
+	liveSnapshots int
 }
 
-func newMetrics() *metrics {
+func newEngineStatsCollector(eng Engine, ttl time.Duration) *engineStatsCollector {
+	return &engineStatsCollector{
+		engine: eng,
+		ttl:    ttl,
+		now:    time.Now,
+		genDesc: prometheus.NewDesc(
+			"memsieve_engine_generation",
+			"Current engine catalog generation.",
+			nil, nil,
+		),
+		liveDesc: prometheus.NewDesc(
+			"memsieve_engine_live_snapshots",
+			"Published catalogs currently alive (current + pinned readers).",
+			nil, nil,
+		),
+	}
+}
+
+func (c *engineStatsCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.genDesc
+	ch <- c.liveDesc
+}
+
+func (c *engineStatsCollector) Collect(ch chan<- prometheus.Metric) {
+	c.mu.Lock()
+	now := c.now()
+	needFetch := c.last.IsZero() || now.Sub(c.last) >= c.ttl
+	if needFetch {
+		// Claim the refresh slot before releasing the lock so the (possibly
+		// expensive) Stats() call never blocks setGeneration or concurrent
+		// scrapes, and concurrent scrapes do not stampede Stats().
+		c.last = now
+	}
+	c.mu.Unlock()
+	if needFetch {
+		if st, err := c.engine.Stats(); err == nil && st != nil {
+			c.mu.Lock()
+			c.liveSnapshots = st.LiveSnapshots
+			if st.Generation > c.generation {
+				c.generation = st.Generation
+			}
+			c.mu.Unlock()
+		}
+	}
+	c.mu.Lock()
+	gen, live := c.generation, c.liveSnapshots
+	c.mu.Unlock()
+	ch <- prometheus.MustNewConstMetric(c.genDesc, prometheus.GaugeValue, float64(gen))
+	ch <- prometheus.MustNewConstMetric(c.liveDesc, prometheus.GaugeValue, float64(live))
+}
+
+// setGeneration records a generation obtained from a cheap O(1) engine call.
+func (c *engineStatsCollector) setGeneration(gen uint64) {
+	c.mu.Lock()
+	if gen > c.generation {
+		c.generation = gen
+	}
+	c.mu.Unlock()
+}
+
+// updateFromStats seeds the cache from an explicit full Stats() snapshot.
+func (c *engineStatsCollector) updateFromStats(st *msffi.TableStats) {
+	if st == nil {
+		return
+	}
+	c.mu.Lock()
+	if st.Generation > c.generation {
+		c.generation = st.Generation
+	}
+	c.liveSnapshots = st.LiveSnapshots
+	c.last = c.now()
+	c.mu.Unlock()
+}
+
+// metrics bundles the Prometheus collectors owned by one Server.
+type metrics struct {
+	registry    *prometheus.Registry
+	requests    *prometheus.CounterVec
+	duration    *prometheus.HistogramVec
+	queryRows   prometheus.Histogram
+	batchRows   prometheus.Counter
+	engineStats *engineStatsCollector
+}
+
+func newMetrics(eng Engine, ttl time.Duration) *metrics {
 	reg := prometheus.NewRegistry()
 	m := &metrics{
 		registry: reg,
@@ -141,25 +245,10 @@ func newMetrics() *metrics {
 			Name: "memsieve_batch_rows_applied_total",
 			Help: "Total batch operations successfully applied.",
 		}),
-		generation: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "memsieve_engine_generation",
-			Help: "Current engine catalog generation.",
-		}),
-		liveSnaps: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "memsieve_engine_live_snapshots",
-			Help: "Published catalogs currently alive (current + pinned readers).",
-		}),
+		engineStats: newEngineStatsCollector(eng, ttl),
 	}
-	reg.MustRegister(m.requests, m.duration, m.queryRows, m.batchRows, m.generation, m.liveSnaps)
+	reg.MustRegister(m.requests, m.duration, m.queryRows, m.batchRows, m.engineStats)
 	return m
-}
-
-func (m *metrics) updateGauges(st *msffi.TableStats) {
-	if st == nil {
-		return
-	}
-	m.generation.Set(float64(st.Generation))
-	m.liveSnaps.Set(float64(st.LiveSnapshots))
 }
 
 type clusterIndexMeta struct {
@@ -195,7 +284,7 @@ func New(cfg Config, eng Engine) *Server {
 		cfg:     cfg,
 		engine:  eng,
 		log:     cfg.Logger,
-		metrics: newMetrics(),
+		metrics: newMetrics(eng, cfg.StatsCacheTTL),
 		sem:     make(chan struct{}, cfg.MaxConcurrentQueries),
 		mux:     http.NewServeMux(),
 		schemas: make(map[string]*indexesMeta),
@@ -232,8 +321,7 @@ func (s *Server) buildHandler() http.Handler {
 	if s.cfg.Gzip {
 		h = gzipMiddleware(h)
 	}
-	h = s.metricsMiddleware(h)
-	h = s.accessLogMiddleware(h)
+	h = s.observeMiddleware(h)
 	h = requestIDMiddleware(h)
 	return h
 }
@@ -273,12 +361,39 @@ func validRequestID(id string) bool {
 	return true
 }
 
+type requestIDGen struct {
+	mu  sync.Mutex
+	buf [512]byte
+	off int
+}
+
+var requestIDs requestIDGen
+
+// fill copies 16 random bytes into dst, refilling a shared random buffer in
+// bulk from crypto/rand so the hot path avoids a syscall per request.
+func (g *requestIDGen) fill(dst []byte) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.off+len(dst) > len(g.buf) {
+		if _, err := rand.Read(g.buf[:]); err != nil {
+			g.off = 0
+			return false
+		}
+		g.off = 0
+	}
+	copy(dst, g.buf[g.off:g.off+len(dst)])
+	g.off += len(dst)
+	return true
+}
+
 func randomRequestID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	if !requestIDs.fill(b[:]) {
 		return strconv.FormatInt(time.Now().UnixNano(), 16)
 	}
-	return hex.EncodeToString(b[:])
+	var out [32]byte
+	hex.Encode(out[:], b[:])
+	return string(out[:])
 }
 
 type statusWriter struct {
@@ -315,7 +430,7 @@ func (w *statusWriter) Flush() {
 }
 
 // routeLabel maps a request path to the stable route template used as a
-// metric/log label (request.Pattern is only available from Go 1.23).
+// metric/log label without allocating.
 func routeLabel(r *http.Request) string {
 	p := r.URL.Path
 	switch p {
@@ -331,32 +446,64 @@ func routeLabel(r *http.Request) string {
 		"/debug/pprof/symbol", "/debug/pprof/trace":
 		return "/debug/pprof/"
 	}
-	if rest, ok := strings.CutPrefix(p, "/v1/tables/"); ok {
-		parts := strings.Split(rest, "/")
-		if len(parts) == 2 && parts[0] != "" {
-			switch parts[1] {
-			case "rows":
-				return "/v1/tables/{table}/rows"
-			case "stats":
-				return "/v1/tables/{table}/stats"
+	const prefix = "/v1/tables/"
+	if strings.HasPrefix(p, prefix) {
+		rest := p[len(prefix):]
+		if i := strings.IndexByte(rest, '/'); i > 0 {
+			tail := rest[i+1:]
+			if strings.IndexByte(tail, '/') < 0 {
+				switch tail {
+				case "rows":
+					return "/v1/tables/{table}/rows"
+				case "stats":
+					return "/v1/tables/{table}/stats"
+				}
 			}
 		}
 	}
 	return "other"
 }
 
-func (s *Server) accessLogMiddleware(next http.Handler) http.Handler {
+var statusLabels = func() [600]string {
+	var labels [600]string
+	for i := range labels {
+		labels[i] = strconv.Itoa(i)
+	}
+	return labels
+}()
+
+func statusLabel(code int) string {
+	if code >= 0 && code < len(statusLabels) {
+		return statusLabels[code]
+	}
+	return strconv.Itoa(code)
+}
+
+// observeMiddleware wraps one response writer to record metrics and (when
+// enabled) an access log entry, avoiding duplicate wrappers and route
+// computations per request.
+func (s *Server) observeMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
 		route := routeLabel(r)
+		s.metrics.requests.WithLabelValues(route, statusLabel(sw.status)).Inc()
+		s.metrics.duration.WithLabelValues(route).Observe(time.Since(start).Seconds())
+
 		level := slog.LevelInfo
-		if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
+		if route == "/healthz" || route == "/metrics" || route == "/debug/pprof/" {
 			level = slog.LevelDebug
 		}
-		s.log.Log(r.Context(), level, "http request",
-			"request_id", requestIDFromContext(r.Context()),
+		if !s.cfg.AccessLog && level == slog.LevelInfo {
+			level = slog.LevelDebug
+		}
+		ctx := r.Context()
+		if !s.log.Enabled(ctx, level) {
+			return
+		}
+		s.log.Log(ctx, level, "http request",
+			"request_id", requestIDFromContext(ctx),
 			"method", r.Method,
 			"path", r.URL.Path,
 			"route", route,
@@ -364,17 +511,6 @@ func (s *Server) accessLogMiddleware(next http.Handler) http.Handler {
 			"bytes", sw.bytes,
 			"duration_ms", float64(time.Since(start).Microseconds())/1000.0,
 		)
-	})
-}
-
-func (s *Server) metricsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(sw, r)
-		route := routeLabel(r)
-		s.metrics.requests.WithLabelValues(route, strconv.Itoa(sw.status)).Inc()
-		s.metrics.duration.WithLabelValues(route).Observe(time.Since(start).Seconds())
 	})
 }
 
@@ -433,7 +569,8 @@ func acceptsGzip(header string) bool {
 
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		ae := r.Header.Get("Accept-Encoding")
+		if ae == "" || !acceptsGzip(ae) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -533,19 +670,45 @@ func mapEngineError(err error, fallbackStatus int) *APIError {
 	}
 }
 
-func decodeBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) *APIError {
+func readBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, *APIError) {
 	if r.Body == nil {
-		return apiErr(http.StatusBadRequest, "invalid_json", "request body is required")
+		return nil, apiErr(http.StatusBadRequest, "invalid_json", "request body is required")
+	}
+	if r.ContentLength > maxBytes {
+		return nil, apiErr(http.StatusRequestEntityTooLarge, "body_too_large",
+			fmt.Sprintf("request body exceeds %d bytes", maxBytes))
+	}
+	// The common case sends a known Content-Length: read exactly one
+	// right-sized buffer instead of growing a 512-byte buffer per request.
+	if r.ContentLength >= 0 {
+		if r.ContentLength == 0 {
+			return nil, nil
+		}
+		data := make([]byte, int(r.ContentLength))
+		if _, err := io.ReadFull(r.Body, data); err != nil {
+			return nil, apiErr(http.StatusBadRequest, "invalid_json", err.Error())
+		}
+		return data, nil
 	}
 	body := http.MaxBytesReader(w, r.Body, maxBytes)
-	dec := json.NewDecoder(body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	data, err := io.ReadAll(body)
+	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			return apiErr(http.StatusRequestEntityTooLarge, "body_too_large",
+			return nil, apiErr(http.StatusRequestEntityTooLarge, "body_too_large",
 				fmt.Sprintf("request body exceeds %d bytes", maxBytes))
 		}
+		return nil, apiErr(http.StatusBadRequest, "invalid_json", err.Error())
+	}
+	return data, nil
+}
+
+// decodeStrict decodes a single JSON value with unknown fields rejected,
+// preserving the error envelope semantics of the original streaming decoder.
+func decodeStrict(data []byte, dst any) *APIError {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
 			return apiErr(http.StatusBadRequest, "invalid_json", "request body is empty")
 		}
@@ -553,14 +716,73 @@ func decodeBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any)
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			return apiErr(http.StatusRequestEntityTooLarge, "body_too_large",
-				fmt.Sprintf("request body exceeds %d bytes", maxBytes))
-		}
 		return apiErr(http.StatusBadRequest, "invalid_json", "request body must contain a single JSON value")
 	}
 	return nil
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, raw []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+// countRawIDs counts elements of the top-level "ids" array in a raw FFI
+// response JSON document. It avoids decoding the full response on the hot
+// path while keeping memsieve_query_rows_returned accurate.
+func countRawIDs(raw []byte) int {
+	needle := []byte(`"ids"`)
+	off := 0
+	for off < len(raw) {
+		i := bytes.Index(raw[off:], needle)
+		if i < 0 {
+			return 0
+		}
+		pos := off + i + len(needle)
+		pos = skipJSONSpace(raw, pos)
+		if pos >= len(raw) || raw[pos] != ':' {
+			off += i + len(needle)
+			continue
+		}
+		pos = skipJSONSpace(raw, pos+1)
+		if pos >= len(raw) || raw[pos] != '[' {
+			off += i + len(needle)
+			continue
+		}
+		pos++
+		n := 0
+		for pos < len(raw) {
+			c := raw[pos]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				pos++
+				continue
+			}
+			if c == ']' {
+				return n
+			}
+			n++
+			for pos < len(raw) && raw[pos] != ',' && raw[pos] != ']' {
+				pos++
+			}
+			if pos < len(raw) && raw[pos] == ',' {
+				pos++
+			}
+		}
+		return n
+	}
+	return 0
+}
+
+func skipJSONSpace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 // ---------- handlers ----------
@@ -577,15 +799,17 @@ func (s *Server) metricsHandler() http.Handler {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if st, err := s.engine.Stats(); err == nil {
-		s.metrics.updateGauges(st)
-	}
 	s.metricsHandler().ServeHTTP(w, r)
 }
 
 func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
+	data, e := readBody(w, r, s.cfg.MaxBodyBytes)
+	if e != nil {
+		writeError(w, r, e)
+		return
+	}
 	var raw json.RawMessage
-	if e := decodeBody(w, r, s.cfg.MaxBodyBytes, &raw); e != nil {
+	if e := decodeStrict(data, &raw); e != nil {
 		writeError(w, r, e)
 		return
 	}
@@ -595,9 +819,9 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	gen := uint64(0)
-	if st, err := s.engine.Stats(); err == nil {
-		gen = st.Generation
-		s.metrics.updateGauges(st)
+	if g, err := s.engine.Generation(); err == nil {
+		gen = g
+		s.metrics.engineStats.setGeneration(g)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"table": name, "generation": gen})
 }
@@ -687,8 +911,13 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, apiErr(http.StatusBadRequest, "invalid_table", err.Error()))
 		return
 	}
+	data, e := readBody(w, r, s.cfg.MaxBodyBytes)
+	if e != nil {
+		writeError(w, r, e)
+		return
+	}
 	var batch msffi.Batch
-	if e := decodeBody(w, r, s.cfg.MaxBodyBytes, &batch); e != nil {
+	if e := decodeStrict(data, &batch); e != nil {
 		writeError(w, r, e)
 		return
 	}
@@ -716,14 +945,14 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.engine.ApplyBatch(table, &batch); err != nil {
+	if err := s.engine.ApplyBatchJSON(table, data); err != nil {
 		writeError(w, r, mapEngineError(err, http.StatusBadRequest))
 		return
 	}
 	gen := uint64(0)
-	if st, err := s.engine.Stats(); err == nil {
-		gen = st.Generation
-		s.metrics.updateGauges(st)
+	if g, err := s.engine.Generation(); err == nil {
+		gen = g
+		s.metrics.engineStats.setGeneration(g)
 	}
 	s.metrics.batchRows.Add(float64(len(batch.Ops)))
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -740,13 +969,18 @@ type arrayQueryResponse struct {
 }
 
 type queryWorkerResult struct {
-	resp *msffi.QueryResponse
-	err  error
+	raw []byte
+	err error
 }
 
 func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
+	data, e := readBody(w, r, s.cfg.MaxBodyBytes)
+	if e != nil {
+		writeError(w, r, e)
+		return
+	}
 	var req msffi.QueryRequest
-	if e := decodeBody(w, r, s.cfg.MaxBodyBytes, &req); e != nil {
+	if e := decodeStrict(data, &req); e != nil {
 		writeError(w, r, e)
 		return
 	}
@@ -755,8 +989,15 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	arrays := req.Format == "arrays"
+	reqJSON := data
 	if arrays {
 		req.Format = "rows"
+		var err error
+		reqJSON, err = json.Marshal(&req)
+		if err != nil {
+			writeError(w, r, apiErr(http.StatusInternalServerError, "internal_error", "encode query: "+err.Error()))
+			return
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.QueryTimeout)
@@ -793,8 +1034,8 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.BeforeQuery != nil {
 			s.cfg.BeforeQuery(ctx)
 		}
-		resp, err := s.engine.Query(&req)
-		ch <- queryWorkerResult{resp: resp, err: err}
+		raw, err := s.engine.QueryRawJSON(reqJSON)
+		ch <- queryWorkerResult{raw: raw, err: err}
 	}()
 
 	var res queryWorkerResult
@@ -809,13 +1050,17 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, mapEngineError(res.err, http.StatusInternalServerError))
 		return
 	}
-	resp := res.resp
-	if resp == nil {
+	if len(res.raw) == 0 {
 		writeError(w, r, apiErr(http.StatusInternalServerError, "internal_error", "empty query response"))
 		return
 	}
-	s.metrics.queryRows.Observe(float64(len(resp.IDs)))
+	s.metrics.queryRows.Observe(float64(countRawIDs(res.raw)))
 	if arrays {
+		var resp msffi.QueryResponse
+		if err := json.Unmarshal(res.raw, &resp); err != nil {
+			writeError(w, r, apiErr(http.StatusInternalServerError, "internal_error", "decode query response: "+err.Error()))
+			return
+		}
 		rows := make([][]json.RawMessage, 0, len(resp.Rows))
 		for _, row := range resp.Rows {
 			out := make([]json.RawMessage, len(req.Select))
@@ -835,7 +1080,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeRawJSON(w, http.StatusOK, res.raw)
 }
 
 type tableStatsResponse struct {
@@ -862,7 +1107,7 @@ func (s *Server) handleTableStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, mapEngineError(err, http.StatusInternalServerError))
 		return
 	}
-	s.metrics.updateGauges(st)
+	s.metrics.engineStats.updateFromStats(st)
 	rows, ok := st.TableLiveRows[table]
 	if !ok {
 		writeError(w, r, apiErr(http.StatusNotFound, "table_not_found",

@@ -702,6 +702,43 @@ pub unsafe extern "C" fn ms_stats_json(engine: *mut ms_engine_t) -> *mut c_char 
     })
 }
 
+fn generation_impl(engine_ptr: *mut ms_engine_t) -> Result<u64, (c_int, String)> {
+    let engine = unsafe { engine_ref(engine_ptr)? };
+    Ok(engine.snapshot().generation())
+}
+
+/// Returns the current catalog generation.
+///
+/// This only reads the lock-free current snapshot and is O(1); it does not
+/// compute the engine statistics (which may walk every row). On error (null
+/// handle or caught panic) returns `0` and sets the thread-local last error.
+///
+/// # Safety
+/// `engine` must be null or a live handle returned by `ms_engine_new` that
+/// has not been freed.
+#[no_mangle]
+pub unsafe extern "C" fn ms_engine_generation(engine: *mut ms_engine_t) -> u64 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        clear_error();
+        match generation_impl(engine) {
+            Ok(g) => g,
+            Err(e) => {
+                fail(e);
+                0
+            }
+        }
+    })) {
+        Ok(g) => g,
+        Err(payload) => {
+            set_error(
+                code(ms_error_code::MS_ERR_PANIC),
+                format!("panic caught at FFI boundary: {}", panic_message(payload)),
+            );
+            0
+        }
+    }
+}
+
 /// Returns the thread-local last error message.
 ///
 /// The returned pointer is borrowed and valid until the next `ms_*` call on

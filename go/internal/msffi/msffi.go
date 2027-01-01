@@ -51,6 +51,33 @@ static char *ms_go_query(ms_engine_t *e, const char *req, int *code, char *errbu
     return res;
 }
 
+static char *ms_go_query_bytes(ms_engine_t *e, const char *req, size_t reqlen, int *code, char *errbuf, size_t errlen) {
+    char *tmp = (char *)malloc(reqlen + 1);
+    if (tmp == NULL) {
+        *code = MS_ERR_INTERNAL;
+        if (errbuf != NULL && errlen > 0) {
+            snprintf(errbuf, errlen, "out of memory");
+        }
+        return NULL;
+    }
+    if (reqlen > 0) {
+        memcpy(tmp, req, reqlen);
+    }
+    tmp[reqlen] = '\0';
+    char *res = ms_go_query(e, tmp, code, errbuf, errlen);
+    free(tmp);
+    return res;
+}
+
+static int ms_go_generation(ms_engine_t *e, uint64_t *gen, int *code, char *errbuf, size_t errlen) {
+    *gen = (uint64_t)ms_engine_generation(e);
+    *code = ms_last_error_code();
+    if (*code != MS_OK) {
+        ms_go_copy_error(errbuf, errlen);
+    }
+    return *code;
+}
+
 static char *ms_go_stats(ms_engine_t *e, int *code, char *errbuf, size_t errlen) {
     char *res = ms_stats_json(e);
     if (res == NULL) {
@@ -85,13 +112,32 @@ static int ms_go_apply_batch(ms_engine_t *e, const char *table, const char *batc
     }
     return rc;
 }
+
+static int ms_go_apply_batch_bytes(ms_engine_t *e, const char *table, const char *batch, size_t batchlen, char *errbuf, size_t errlen) {
+    char *tmp = (char *)malloc(batchlen + 1);
+    if (tmp == NULL) {
+        if (errbuf != NULL && errlen > 0) {
+            snprintf(errbuf, errlen, "out of memory");
+        }
+        return MS_ERR_INTERNAL;
+    }
+    if (batchlen > 0) {
+        memcpy(tmp, batch, batchlen);
+    }
+    tmp[batchlen] = '\0';
+    int rc = ms_go_apply_batch(e, table, tmp, errbuf, errlen);
+    free(tmp);
+    return rc;
+}
 */
 import "C"
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"unsafe"
@@ -408,25 +454,28 @@ func (e *Engine) ApplyBatch(table string, batch *Batch) error {
 	return e.ApplyBatchJSON(table, data)
 }
 
-// ApplyBatchJSON applies raw batch JSON to a table.
+// ApplyBatchJSON applies raw batch JSON to a table without re-encoding it.
 func (e *Engine) ApplyBatchJSON(table string, batchJSON []byte) error {
 	h, unlock, err := e.rlock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if bytes.IndexByte(batchJSON, 0) >= 0 {
+		return &EngineError{Code: CodeInvalidArg, Message: "string argument contains a NUL byte"}
+	}
 	ct, err := cString(table)
 	if err != nil {
 		return err
 	}
 	defer C.free(unsafe.Pointer(ct))
-	cb, err := cString(string(batchJSON))
-	if err != nil {
-		return err
+	var bp *C.char
+	if len(batchJSON) > 0 {
+		bp = (*C.char)(unsafe.Pointer(unsafe.SliceData(batchJSON)))
 	}
-	defer C.free(unsafe.Pointer(cb))
 	var errBuf [errBufSize]C.char
-	rc := C.ms_go_apply_batch(h, ct, cb, &errBuf[0], errBufSize)
+	rc := C.ms_go_apply_batch_bytes(h, ct, bp, C.size_t(len(batchJSON)), &errBuf[0], errBufSize)
+	runtime.KeepAlive(batchJSON)
 	if rc != C.MS_OK {
 		return newError(rc, &errBuf)
 	}
@@ -445,31 +494,65 @@ func (e *Engine) Query(req *QueryRequest) (*QueryResponse, error) {
 	return e.QueryJSON(data)
 }
 
-// QueryJSON executes a raw JSON query request.
-func (e *Engine) QueryJSON(reqJSON []byte) (*QueryResponse, error) {
+// QueryRawJSON executes a raw JSON query request and returns the raw JSON
+// response bytes produced by the core. The request bytes are passed to the
+// FFI as-is (no re-marshal) and the response bytes are copied out of the C
+// buffer without decoding, so callers can write them straight to a client.
+func (e *Engine) QueryRawJSON(reqJSON []byte) ([]byte, error) {
 	h, unlock, err := e.rlock()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	cr, err := cString(string(reqJSON))
-	if err != nil {
-		return nil, err
+	if bytes.IndexByte(reqJSON, 0) >= 0 {
+		return nil, &EngineError{Code: CodeInvalidArg, Message: "string argument contains a NUL byte"}
 	}
-	defer C.free(unsafe.Pointer(cr))
+	var rp *C.char
+	if len(reqJSON) > 0 {
+		rp = (*C.char)(unsafe.Pointer(unsafe.SliceData(reqJSON)))
+	}
 	var errBuf [errBufSize]C.char
 	var code C.int
-	res := C.ms_go_query(h, cr, &code, &errBuf[0], errBufSize)
+	res := C.ms_go_query_bytes(h, rp, C.size_t(len(reqJSON)), &code, &errBuf[0], errBufSize)
+	runtime.KeepAlive(reqJSON)
 	if res == nil {
 		return nil, newError(code, &errBuf)
 	}
-	raw := C.GoString(res)
+	n := C.strlen(res)
+	out := C.GoBytes(unsafe.Pointer(res), C.int(n))
 	C.ms_string_free(res)
+	return out, nil
+}
+
+// QueryJSON executes a raw JSON query request and decodes the response.
+func (e *Engine) QueryJSON(reqJSON []byte) (*QueryResponse, error) {
+	raw, err := e.QueryRawJSON(reqJSON)
+	if err != nil {
+		return nil, err
+	}
 	var out QueryResponse
-	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("msffi: decode query response: %w", err)
 	}
 	return &out, nil
+}
+
+// Generation returns the current catalog generation in O(1) without
+// computing the engine statistics snapshot.
+func (e *Engine) Generation() (uint64, error) {
+	h, unlock, err := e.rlock()
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	var errBuf [errBufSize]C.char
+	var code C.int
+	var gen C.uint64_t
+	rc := C.ms_go_generation(h, &gen, &code, &errBuf[0], errBufSize)
+	if rc != C.MS_OK {
+		return 0, newError(code, &errBuf)
+	}
+	return uint64(gen), nil
 }
 
 // Stats returns engine statistics.

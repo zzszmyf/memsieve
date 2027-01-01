@@ -80,6 +80,7 @@ int          ms_load_ndjson(ms_engine_t *engine, const char *table, const char *
 int          ms_apply_batch(ms_engine_t *engine, const char *table, const char *batch_json);
 char        *ms_query_json(ms_engine_t *engine, const char *req_json);
 char        *ms_stats_json(ms_engine_t *engine);
+uint64_t     ms_engine_generation(ms_engine_t *engine);
 const char  *ms_last_error(void);
 int          ms_last_error_code(void);
 void         ms_string_free(char *ptr);
@@ -122,6 +123,10 @@ const char  *ms_version(void);
   `MS_ERR_QUERY`. On success returns a heap JSON string owned by the caller.
 - `ms_stats_json(engine)` — returns the engine stats JSON (§6) as a heap
   string.
+- `ms_engine_generation(engine)` — returns the current catalog generation in
+  O(1) by reading the lock-free current snapshot; it never computes the
+  memory-usage statistics (`ms_stats_json`). On error (null handle or caught
+  panic) returns `0` and sets the thread-local last error.
 - `ms_last_error()` / `ms_last_error_code()` — return the calling thread's
   last error message and code (`MS_OK` when none is set; message is `""` when
   none is set).
@@ -480,7 +485,9 @@ resp, err := eng.Query(&msffi.QueryRequest{
     Format: "rows", Select: []string{"items.id"},
 })
 resp, err = eng.QueryJSON([]byte(queryJSON))
+raw, err := eng.QueryRawJSON([]byte(queryJSON)) // undecoded FFI response JSON
 
+gen, err := eng.Generation()       // O(1) catalog generation (no Stats walk)
 stats, err := eng.Stats()          // *msffi.TableStats (engine-wide, see §6)
 v := msffi.Version()               // "0.1.0"
 ```
@@ -491,6 +498,12 @@ v := msffi.Version()               // "0.1.0"
   `QueryResponse.Rows`/`Explain` keep `json.RawMessage` so large `u64` values
   survive round-trips; `QueryResponse` tracks whether `rows` was present so an
   empty `rows` array is preserved on marshal.
+- `QueryRawJSON` passes the request bytes to `ms_query_json` without
+  re-encoding and copies the raw response JSON out of the C buffer without
+  decoding; `QueryJSON` is `QueryRawJSON` plus a decode into
+  `QueryResponse`. `ApplyBatchJSON` passes the batch bytes directly (length-
+  based helper, no Go string conversion). `Generation` calls
+  `ms_engine_generation` (O(1)) and avoids `Stats()`.
 - `EngineError{Code int, Message string}` carries the C ABI error code and
   message; constants `CodeOK`..`CodeInternal` mirror `ms_error_code`.
 - `Engine` is safe for concurrent use: methods take an `RLock`, `Close`
@@ -516,7 +529,11 @@ v := msffi.Version()               // "0.1.0"
 All request bodies must be a single JSON value. Query and batch request
 bodies use the strict decoder, so unknown fields are rejected
 (`400 invalid_json`); schema JSON for `POST /v1/tables` is parsed
-non-strictly and unknown schema fields are ignored. There are no
+non-strictly and unknown schema fields are ignored. After Go-side validation
+the **original raw request bytes** are passed to the FFI for `/v1/query`
+(`format` `""`/`ids`/`rows`) and `/v1/tables/{table}/rows`; responses are the
+raw FFI JSON bytes written without decode/re-encode (only `format: "arrays"`
+is reshaped from the raw `rows` objects into arrays). There are no
 delete/update table endpoints; `POST /v1/tables` is create-only
 (`409 table_exists` on duplicate). `GET /v1/tables/{table}/stats` returns
 `404 table_not_found` for an unknown table.
@@ -574,6 +591,8 @@ random bytes hex-encoded).
 | `--query-timeout` | `MEMSIERVE_QUERY_TIMEOUT` | `5s` | query response deadline |
 | `--max-concurrent-queries` | `MEMSIERVE_MAX_CONCURRENT_QUERIES` | `64` | in-flight engine call cap |
 | `--gzip` | `MEMSIERVE_GZIP` | `true` | gzip responses when `Accept-Encoding` allows |
+| `--access-log` | `MEMSIERVE_ACCESS_LOG` | `false` | log every request at info level (default: debug only) |
+| `--stats-cache-ttl` | `MEMSIERVE_STATS_CACHE_TTL` | `5s` | minimum interval between engine stats refreshes for `/metrics` gauges |
 | `--shutdown-timeout` | `MEMSIERVE_SHUTDOWN_TIMEOUT` | `10s` | graceful drain timeout |
 
 Flags take precedence over environment variables; invalid env values and
@@ -611,11 +630,15 @@ Schema and data errors abort startup with a non-zero exit code and a
      At most `--max-concurrent-queries` engine calls can be running or
      abandoned this way.
 - Access logs are structured JSON per request with `request_id`, `method`,
-  `path`, `route`, `status`, `bytes`, `duration_ms` (`/healthz` and `/metrics`
-  logged at debug level, others at info). `route` is the path template
-  (`/v1/query`, `/v1/tables`, `/v1/tables/{table}/rows`,
-  `/v1/tables/{table}/stats`, `/healthz`, `/metrics`, `/debug/pprof/`, or
-  `other`).
+  `path`, `route`, `status`, `bytes`, `duration_ms`. By default they are
+  emitted at **debug** level only, so at the default `--log-level info` there
+  is no per-request logging on the hot path. `--access-log` /
+  `MEMSIERVE_ACCESS_LOG=true` opts into info-level access logs for API routes;
+  `/healthz`, `/metrics` and `/debug/pprof/*` always stay at debug level.
+  Request IDs (`X-Request-ID`) and error logs (panic recovery, startup, query
+  worker panic) are always kept. `route` is the path template (`/v1/query`,
+  `/v1/tables`, `/v1/tables/{table}/rows`, `/v1/tables/{table}/stats`,
+  `/healthz`, `/metrics`, `/debug/pprof/`, or `other`).
 - Panic recovery converts handler and query-worker panics into a logged
   `500 internal_error` JSON envelope (stack included in logs); the server keeps
   serving afterwards.
@@ -643,8 +666,20 @@ default Go/process collectors):
 | `memsieve_engine_generation` | gauge | — |
 | `memsieve_engine_live_snapshots` | gauge | — |
 
-Gauges are refreshed on successful `POST /v1/tables`, `POST .../rows` and on
-every `/metrics` scrape.
+Engine gauge refresh semantics:
+
+- `memsieve_engine_generation` is updated cheaply after successful
+  `POST /v1/tables` and `POST .../rows` via the O(1) generation accessor (no
+  `Stats()` call). `memsieve_engine_generation` and
+  `memsieve_engine_live_snapshots` are also refreshed from `Stats()` at most
+  once per `--stats-cache-ttl` (default `5s`) during `/metrics` scrapes, and
+  the cached snapshot is reused between refreshes.
+- `POST /v1/tables/{table}/stats` calls `Stats()` directly to return fresh
+  stats and seeds the `/metrics` cache.
+- Batch apply and query paths never call `Stats()`; batch responses take
+  `generation` from the O(1) accessor. Consequently `memsieve_engine_live_snapshots`
+  may lag by up to `--stats-cache-ttl`, while `memsieve_engine_generation` is
+  current after creates/batches.
 
 ### 8.6 Query validation specifics
 

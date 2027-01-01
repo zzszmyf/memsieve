@@ -453,3 +453,44 @@ fn query_error_codes() {
         ms_engine_free(e);
     }
 }
+
+#[test]
+fn engine_generation_is_cheap_and_tracks_mutations() {
+    // Empty engine starts at generation 0.
+    let empty = unsafe { ms_engine_new(cstr("").as_ptr()) };
+    assert!(!empty.is_null());
+    unsafe {
+        assert_eq!(ms_engine_generation(empty), 0);
+        assert_eq!(ms_last_error_code(), 0);
+        ms_engine_free(empty);
+    }
+
+    // Creating a table and applying a batch each bump the generation.
+    let e = new_engine(ITEMS_SCHEMA);
+    unsafe {
+        assert_eq!(ms_engine_generation(e), 1);
+        let batch = cstr(r#"{"ops":[]}"#);
+        assert_eq!(
+            ms_apply_batch(e, cstr("items").as_ptr(), batch.as_ptr()),
+            ms_error_code::MS_OK as i32
+        );
+        assert_eq!(ms_engine_generation(e), 2);
+
+        // Errors leave the generation unchanged.
+        let bad = cstr("{bad");
+        assert_eq!(
+            ms_apply_batch(e, cstr("items").as_ptr(), bad.as_ptr()),
+            ms_error_code::MS_ERR_BATCH as i32
+        );
+        assert_eq!(ms_engine_generation(e), 2);
+        assert_eq!(ms_last_error_code(), 0);
+
+        // Null handle reports INVALID_ARG and returns 0.
+        assert_eq!(ms_engine_generation(std::ptr::null_mut()), 0);
+        assert_eq!(
+            ms_last_error_code(),
+            ms_error_code::MS_ERR_INVALID_ARG as i32
+        );
+        ms_engine_free(e);
+    }
+}

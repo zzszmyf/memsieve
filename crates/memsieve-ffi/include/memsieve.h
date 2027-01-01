@@ -98,6 +98,19 @@ int ms_apply_batch(struct ms_engine_t *engine, const char *table, const char *ba
 void ms_engine_free(struct ms_engine_t *engine);
 
 /**
+ * Returns the current catalog generation.
+ *
+ * This only reads the lock-free current snapshot and is O(1); it does not
+ * compute the engine statistics (which may walk every row). On error (null
+ * handle or caught panic) returns `0` and sets the thread-local last error.
+ *
+ * # Safety
+ * `engine` must be null or a live handle returned by `ms_engine_new` that
+ * has not been freed.
+ */
+uint64_t ms_engine_generation(struct ms_engine_t *engine);
+
+/**
  * Creates an engine handle.
  *
  * `schema_json` must be a table schema JSON object, or an empty string to

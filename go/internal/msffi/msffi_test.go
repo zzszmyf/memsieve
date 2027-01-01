@@ -187,6 +187,68 @@ func TestEndToEndGoldenAndStats(t *testing.T) {
 	}
 }
 
+func TestQueryRawJSONAndGeneration(t *testing.T) {
+	eng := newLoadedEngine(t)
+	gen, err := eng.Generation()
+	if err != nil {
+		t.Fatalf("Generation: %v", err)
+	}
+	if gen != 4 {
+		t.Fatalf("generation = %d, want 4", gen)
+	}
+	for _, name := range []string{"filter", "join", "explain"} {
+		req, err := os.ReadFile(filepath.Join(goldenDir(), name+"_request.json"))
+		if err != nil {
+			t.Fatalf("read %s request: %v", name, err)
+		}
+		raw, err := eng.QueryRawJSON(req)
+		if err != nil {
+			t.Fatalf("QueryRawJSON %s: %v", name, err)
+		}
+		resp, err := eng.QueryJSON(req)
+		if err != nil {
+			t.Fatalf("QueryJSON %s: %v", name, err)
+		}
+		want, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		var gotV, wantV any
+		if err := json.Unmarshal(raw, &gotV); err != nil {
+			t.Fatalf("raw %s is not JSON: %v (%s)", name, err, raw)
+		}
+		if err := json.Unmarshal(want, &wantV); err != nil {
+			t.Fatalf("want %s is not JSON: %v", name, err)
+		}
+		if !reflect.DeepEqual(gotV, wantV) {
+			t.Fatalf("%s raw response mismatch:\n got: %s\nwant: %s", name, raw, want)
+		}
+	}
+	// Malformed query maps to CodeQuery; NUL is rejected locally; closed engine
+	// returns ErrClosed.
+	if _, err := eng.QueryRawJSON([]byte(`{bad`)); !isCode(err, CodeQuery) {
+		t.Fatalf("bad raw query: %v", err)
+	}
+	if _, err := eng.QueryRawJSON([]byte("{\"table\":\"items\"}\x00")); !isCode(err, CodeInvalidArg) {
+		t.Fatalf("NUL raw query: %v", err)
+	}
+	if err := eng.ApplyBatchJSON("items", []byte(`{"ops":[]}`)); err != nil {
+		t.Fatalf("ApplyBatchJSON: %v", err)
+	}
+	if gen, err = eng.Generation(); err != nil || gen != 5 {
+		t.Fatalf("generation after batch = %d, %v; want 5", gen, err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.QueryRawJSON([]byte(`{"table":"items"}`)); !errors.Is(err, ErrClosed) {
+		t.Fatalf("QueryRawJSON after Close: %v", err)
+	}
+	if _, err := eng.Generation(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Generation after Close: %v", err)
+	}
+}
+
 func TestBatchApply(t *testing.T) {
 	eng := newLoadedEngine(t)
 	batch := &Batch{Ops: []BatchOp{

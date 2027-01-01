@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,11 +129,32 @@ type fakeEngine struct {
 	query func(*msffi.QueryRequest) (*msffi.QueryResponse, error)
 }
 
-func (f fakeEngine) CreateTable(string) error              { return nil }
-func (f fakeEngine) LoadNDJSON(string, string) error       { return nil }
-func (f fakeEngine) ApplyBatch(string, *msffi.Batch) error { return nil }
+func (f fakeEngine) CreateTable(string) error        { return nil }
+func (f fakeEngine) LoadNDJSON(string, string) error { return nil }
+func (f fakeEngine) ApplyBatch(string, *msffi.Batch) error {
+	return nil
+}
+func (f fakeEngine) ApplyBatchJSON(string, []byte) error { return nil }
+func (f fakeEngine) Generation() (uint64, error)         { return 0, nil }
 func (f fakeEngine) QueryJSON([]byte) (*msffi.QueryResponse, error) {
 	return &msffi.QueryResponse{}, nil
+}
+func (f fakeEngine) QueryRawJSON(req []byte) ([]byte, error) {
+	if f.query != nil {
+		var q msffi.QueryRequest
+		if err := json.Unmarshal(req, &q); err != nil {
+			return nil, err
+		}
+		resp, err := f.query(&q)
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil {
+			return []byte(`{"ids":[]}`), nil
+		}
+		return json.Marshal(resp)
+	}
+	return []byte(`{"ids":[]}`), nil
 }
 func (f fakeEngine) Stats() (*msffi.TableStats, error) {
 	return &msffi.TableStats{TableLiveRows: map[string]int{}}, nil
@@ -266,4 +289,220 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.w.Write(p)
+}
+
+type countingEngine struct {
+	*msffi.Engine
+	statsCalls atomic.Int64
+}
+
+func (c *countingEngine) Stats() (*msffi.TableStats, error) {
+	c.statsCalls.Add(1)
+	return c.Engine.Stats()
+}
+
+func TestBatchApplyAvoidsStatsAndCachesMetrics(t *testing.T) {
+	eng, err := msffi.New("")
+	if err != nil {
+		t.Fatalf("msffi.New: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	ce := &countingEngine{Engine: eng}
+	cfg := DefaultConfig()
+	cfg.Logger = discardLogger()
+	cfg.StatsCacheTTL = 100 * time.Millisecond
+	srv := New(cfg, ce)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Schema creation must not need full Stats either.
+	status, _, body := doReq(t, "POST", ts.URL+"/v1/tables", itemsSchema, nil)
+	if status != http.StatusCreated || !strings.Contains(string(body), `"generation":1`) {
+		t.Fatalf("create table: %d %s", status, body)
+	}
+	if got := ce.statsCalls.Load(); got != 0 {
+		t.Fatalf("create table called Stats %d times, want 0", got)
+	}
+
+	// Preload one row directly (outside the HTTP layer).
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "items.ndjson"),
+		[]byte(`{"id":1,"campaign_id":1,"status":1,"bid":10,"tag":"sports"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.LoadNDJSON("items", filepath.Join(dataDir, "items.ndjson")); err != nil {
+		t.Fatalf("LoadNDJSON: %v", err)
+	}
+
+	batch := `{"ops":[{"op":"upsert","row":{"id":2,"campaign_id":1,"status":2,"bid":20,"tag":"sports"}}]}`
+	status, _, body = doReq(t, "POST", ts.URL+"/v1/tables/items/rows", batch, nil)
+	if status != http.StatusOK {
+		t.Fatalf("batch apply: %d %s", status, body)
+	}
+	var applied map[string]any
+	decodeJSON(t, body, &applied)
+	if applied["applied"].(float64) != 1 || applied["generation"].(float64) != 3 {
+		t.Fatalf("unexpected batch response: %s", body)
+	}
+	if got := ce.statsCalls.Load(); got != 0 {
+		t.Fatalf("batch apply called Stats %d times, want 0", got)
+	}
+
+	// First /metrics scrape refreshes gauges through Stats once; a second
+	// scrape within the TTL must reuse the cached snapshot.
+	status, _, body = doReq(t, "GET", ts.URL+"/metrics", "", nil)
+	if status != 200 {
+		t.Fatalf("metrics: %d", status)
+	}
+	if got := ce.statsCalls.Load(); got != 1 {
+		t.Fatalf("first /metrics scrape called Stats %d times, want 1", got)
+	}
+	metricsText := string(body)
+	for _, want := range []string{
+		"memsieve_engine_generation 3",
+		"memsieve_engine_live_snapshots 1",
+	} {
+		if !strings.Contains(metricsText, want) {
+			t.Fatalf("/metrics missing %q:\n%s", want, metricsText)
+		}
+	}
+	status, _, _ = doReq(t, "GET", ts.URL+"/metrics", "", nil)
+	if status != 200 {
+		t.Fatalf("second metrics: %d", status)
+	}
+	if got := ce.statsCalls.Load(); got != 1 {
+		t.Fatalf("second /metrics scrape within TTL called Stats %d times, want 1", got)
+	}
+
+	// After the TTL expires the collector refreshes again.
+	time.Sleep(130 * time.Millisecond)
+	status, _, _ = doReq(t, "GET", ts.URL+"/metrics", "", nil)
+	if status != 200 {
+		t.Fatalf("third metrics: %d", status)
+	}
+	if got := ce.statsCalls.Load(); got != 2 {
+		t.Fatalf("/metrics after TTL called Stats %d times, want 2", got)
+	}
+
+	// The stats endpoint still returns fresh data and calls Stats.
+	status, _, body = doReq(t, "GET", ts.URL+"/v1/tables/items/stats", "", nil)
+	if status != 200 {
+		t.Fatalf("stats: %d %s", status, body)
+	}
+	var stats tableStatsResponse
+	decodeJSON(t, body, &stats)
+	if stats.Rows != 2 || stats.Generation != 3 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if got := ce.statsCalls.Load(); got != 3 {
+		t.Fatalf("stats endpoint called Stats %d times, want 3", got)
+	}
+}
+
+type rawFakeEngine struct {
+	fakeEngine
+	gotQuery   []byte
+	rawResp    []byte
+	gotBatch   []byte
+	generation uint64
+}
+
+func (f *rawFakeEngine) QueryRawJSON(req []byte) ([]byte, error) {
+	f.gotQuery = append([]byte(nil), req...)
+	return f.rawResp, nil
+}
+
+func (f *rawFakeEngine) ApplyBatchJSON(_ string, body []byte) error {
+	f.gotBatch = append([]byte(nil), body...)
+	return nil
+}
+
+func (f *rawFakeEngine) Generation() (uint64, error) { return f.generation, nil }
+
+func TestRawJSONPassthrough(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Logger = discardLogger()
+	fake := &rawFakeEngine{
+		rawResp:    []byte("{\"ids\":[1,2],\"rows\":[{\"items.id\":1}]}\n"),
+		generation: 9,
+	}
+	srv := New(cfg, fake)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	queryBody := "{\n  \"table\": \"items\",\n  \"filters\": [{\"col\": \"id\", \"op\": \"eq\", \"value\": 1}],\n  \"limit\": 5\n}"
+	status, _, body := doReq(t, "POST", ts.URL+"/v1/query", queryBody, nil)
+	if status != http.StatusOK {
+		t.Fatalf("query: %d %s", status, body)
+	}
+	if string(body) != string(fake.rawResp) {
+		t.Fatalf("response was re-encoded:\n got: %q\nwant: %q", body, fake.rawResp)
+	}
+	if string(fake.gotQuery) != queryBody {
+		t.Fatalf("raw request body not passed through:\n got: %q\nwant: %q", fake.gotQuery, queryBody)
+	}
+
+	// Validation/unknown-field rejection happens before the engine call.
+	status, _, body = doReq(t, "POST", ts.URL+"/v1/query", `{"table":"items","bogus":1}`, nil)
+	if status != http.StatusBadRequest || errorCode(t, body) != "invalid_json" {
+		t.Fatalf("unknown field: %d %s", status, body)
+	}
+	if string(fake.gotQuery) != queryBody {
+		t.Fatalf("engine was called for rejected request: %q", fake.gotQuery)
+	}
+
+	batchBody := "{ \"ops\" : [ {\"op\":\"delete\",\"key\":1} ] }\n"
+	status, _, body = doReq(t, "POST", ts.URL+"/v1/tables/items/rows", batchBody, nil)
+	if status != http.StatusOK {
+		t.Fatalf("batch: %d %s", status, body)
+	}
+	if string(fake.gotBatch) != batchBody {
+		t.Fatalf("raw batch body not passed through:\n got: %q\nwant: %q", fake.gotBatch, batchBody)
+	}
+	var applied map[string]any
+	decodeJSON(t, body, &applied)
+	if applied["generation"].(float64) != 9 || applied["applied"].(float64) != 1 {
+		t.Fatalf("unexpected batch response: %s", body)
+	}
+}
+
+func TestAccessLoggingLevels(t *testing.T) {
+	var logBuf bytes.Buffer
+	var mu sync.Mutex
+	cfg := DefaultConfig()
+	cfg.Logger = slog.New(slog.NewJSONHandler(&syncWriter{mu: &mu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	eng := newEngine(t)
+	srv := New(cfg, eng)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	status, _, _ := doReq(t, "GET", ts.URL+"/v1/tables/items/stats", "", nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("stats missing table: %d", status)
+	}
+	mu.Lock()
+	logs := logBuf.String()
+	mu.Unlock()
+	if strings.Contains(logs, `"msg":"http request"`) {
+		t.Fatalf("access log emitted at info without opt-in: %s", logs)
+	}
+
+	// Opt-in enables info-level access logs.
+	logBuf.Reset()
+	cfg2 := DefaultConfig()
+	cfg2.AccessLog = true
+	cfg2.Logger = slog.New(slog.NewJSONHandler(&syncWriter{mu: &mu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	srv2 := New(cfg2, eng)
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+	status, _, _ = doReq(t, "GET", ts2.URL+"/v1/tables/items/stats", "", nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("stats missing table 2: %d", status)
+	}
+	mu.Lock()
+	logs = logBuf.String()
+	mu.Unlock()
+	if !strings.Contains(logs, `"msg":"http request"`) {
+		t.Fatalf("opt-in access log missing: %s", logs)
+	}
 }

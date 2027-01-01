@@ -115,6 +115,14 @@ func parseConfig(args []string, stderr io.Writer) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
+	accessLog, err := envBool("MEMSIERVE_ACCESS_LOG", def.AccessLog)
+	if err != nil {
+		return nil, err
+	}
+	statsCacheTTL, err := envDuration("MEMSIERVE_STATS_CACHE_TTL", def.StatsCacheTTL)
+	if err != nil {
+		return nil, err
+	}
 	shutdownTimeout, err := envDuration("MEMSIERVE_SHUTDOWN_TIMEOUT", 10*time.Second)
 	if err != nil {
 		return nil, err
@@ -131,6 +139,8 @@ func parseConfig(args []string, stderr io.Writer) (*config, error) {
 			QueryTimeout:         queryTimeout,
 			MaxConcurrentQueries: maxConc,
 			Gzip:                 gzip,
+			AccessLog:            accessLog,
+			StatsCacheTTL:        statsCacheTTL,
 		},
 	}
 	fs := flag.NewFlagSet("memsieve-server", flag.ContinueOnError)
@@ -144,6 +154,8 @@ func parseConfig(args []string, stderr io.Writer) (*config, error) {
 	fs.DurationVar(&cfg.server.QueryTimeout, "query-timeout", cfg.server.QueryTimeout, "query response timeout (env MEMSIERVE_QUERY_TIMEOUT)")
 	fs.IntVar(&cfg.server.MaxConcurrentQueries, "max-concurrent-queries", cfg.server.MaxConcurrentQueries, "maximum concurrent in-flight engine calls (env MEMSIERVE_MAX_CONCURRENT_QUERIES)")
 	fs.BoolVar(&cfg.server.Gzip, "gzip", cfg.server.Gzip, "enable gzip response compression (env MEMSIERVE_GZIP)")
+	fs.BoolVar(&cfg.server.AccessLog, "access-log", cfg.server.AccessLog, "log every request at info level (default: debug only) (env MEMSIERVE_ACCESS_LOG)")
+	fs.DurationVar(&cfg.server.StatsCacheTTL, "stats-cache-ttl", cfg.server.StatsCacheTTL, "minimum interval between engine stats refreshes for /metrics gauges (env MEMSIERVE_STATS_CACHE_TTL)")
 	fs.DurationVar(&cfg.shutdownTimeout, "shutdown-timeout", cfg.shutdownTimeout, "graceful shutdown drain timeout (env MEMSIERVE_SHUTDOWN_TIMEOUT)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
