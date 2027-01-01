@@ -168,10 +168,11 @@ warm-up; 1M/10k fixture, ~35 s wall clock locally) and then
 `check_regression.py`, which fails if any benchmark in
 `crates/memsieve-core/benches/baseline.json` regresses by more than 20%
 (override `BENCH_MAX_REGRESSION`). The committed baseline was recorded on the
-macOS arm64 reference machine above, so the job is `continue-on-error: true`
-(soft-fail) initially; once a stable CI reference run exists, refresh
-`baseline.json` from that runner and drop `continue-on-error` to make it
-blocking.
+macOS arm64 reference machine above (refreshed after the #21 optimizations and
+extended with the `json/query_json_*` benches), so the job is
+`continue-on-error: true` (soft-fail) initially; once a stable CI reference run
+exists, refresh `baseline.json` from that runner and drop `continue-on-error`
+to make it blocking.
 
 ## Optimization log (#21)
 
@@ -316,3 +317,92 @@ Prometheus labels, per-query goroutine + timeout select) accounts for most of
 the ~130–200 µs gap between the core engine and the loadgen HTTP p50. Changing
 the FFI to a binary/reused-buffer ABI or optimizing the Go middleware was left
 out of the core scope for #21 and is documented as the next performance step.
+
+## Final results after #21
+
+Criterion smoke configuration (1M/10k rows, sample 10 / 1 s / 0.5 s — the
+configuration recorded in `crates/memsieve-core/benches/baseline.json`):
+
+| benchmark | #20 baseline | final | change |
+|---|---:|---:|---:|
+| `filter/eq_low_cardinality` | 5.69 µs | 2.30 µs | -60% |
+| `filter/eq_high_cardinality` | 2.49 µs | 1.61 µs | -35% |
+| `filter/pk_eq` | 0.583 µs | 0.393 µs | -33% |
+| `filter/range` | 610.4 µs | 4.06 µs | -99.3% |
+| `filter/conjunction_2` | 14.89 µs | 10.52 µs | -29% |
+| `filter/conjunction_4` | 23.68 µs | 13.32 µs | -44% |
+| `filter/conjunction_8` | 24.32 µs | 14.20 µs | -42% |
+| `join/inner` | 201.9 µs | 25.7 µs | -87% |
+| `json/query_json_conjunction_2` | — | 11.84 µs | new |
+| `json/query_json_join_inner` | — | 27.70 µs | new |
+| `json/query_json_pk_eq` | — | 0.803 µs | new |
+| `update/apply_batch_1k` | 3.32 ms | 4.56 ms* | noise |
+| `update/apply_batch_10k` | 49.2 ms | 63.4 ms* | noise |
+
+\* The update path was not changed by #21; the reference host was under heavy
+shared load during the final run (load average >6, earlier >30), so the update
+medians moved within measurement noise (earlier #21 runs measured ~3.3–3.9 ms
+for 1k and ~37–40 ms for 10k). Re-run on an idle reference machine before
+acting on update regressions.
+
+Final Go loadgen, filter query (`status = 1 AND region IN [1,7,9]`,
+`limit 100`), warmup 100, n=2000:
+
+| concurrency | rps | p50 µs / ms | p90 µs / ms | p99 µs / ms | p999 µs / ms | errors |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3,948 | 240 / 0.240 | 287 / 0.287 | 566 / 0.566 | 940 / 0.940 | 0 |
+| 4 | 13,602 | 274 / 0.274 | 354 / 0.354 | 563 / 0.563 | 730 / 0.730 | 0 |
+| 16 | 23,851 | 606 / 0.606 | 987 / 0.987 | 1,687 / 1.687 | 2,137 / 2.137 | 0 |
+
+Final Go loadgen, join query, warmup 200, n=3000:
+
+| concurrency | rps | p50 µs / ms | p90 µs / ms | p99 µs / ms | p999 µs / ms | errors |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 6,247 | 153 / 0.153 | 182 / 0.182 | 227 / 0.227 | 504 / 0.504 | 0 |
+| 16 | 23,768 | 548 / 0.548 | 1,190 / 1.190 | 2,611 / 2.611 | 3,075 / 3.075 | 0 |
+
+### Targets vs measured (final)
+
+| target | measured | status |
+|---|---|---|
+| filter only, p50 ≤ 20 µs | core: eq 1.6–2.3 µs, pk 0.39 µs, range 4.1 µs, 2/4/8 predicates 10.5/13.3/14.2 µs; HTTP p50 240 µs at c=1 | **met in core**; HTTP p50 gap is Go/JSON/cgo stack |
+| filter only, p99 ≤ 200 µs | core criterion has no p99; loadgen HTTP p99 0.57 ms at c=1 | gap in HTTP stack (core p50 headroom ~7×; p99 not instrumented in core) |
+| filter + lookup join, p50 ≤ 100 µs | core `join/inner` 25.7 µs; HTTP p50 153 µs at c=1 | **met in core**; HTTP p50 gap ~53 µs |
+| filter + lookup join, p99 ≤ 1 ms | HTTP p99 0.227 ms at c=1; 2.61 ms at c=16 | met single connection; queuing at c=16 |
+| batch apply of 1% (10k) rows while serving, p99 impact ≤ 2×, no read stalls | `apply_batch_10k` ~37–63 ms; concurrent-serving loadgen not scripted | partial / deferred |
+
+### Remaining #21 items (deferred, with rationale)
+
+- **SIMD/word-level bitmap intersection**: roaring already uses compressed
+  arrays/bitmaps and `&` at container granularity; driver equality now borrows
+  postings and single-range queries use heap merge. The remaining intersections
+  (conjunction_2/4/8) are 10–14 µs total, below the 20 µs target; a custom
+  dense bitset layout was not justified without a profile hotspot.
+- **FFI query result buffer reuse / binary FFI request**: Rust JSON overhead
+  measured at 0.4–2.1 µs (<1% of HTTP latency); the dominant HTTP cost is the
+  Go layer's double JSON conversion (`msffi.Query` marshal + Rust parse,
+  response parse + re-encode) and middleware (request ID `crypto/rand`,
+  per-request structured access log, Prometheus labels, worker goroutine). This
+  requires Go-service/FFI ABI changes outside the core optimization scope; is
+  the highest-value follow-up for HTTP p99 targets.
+- **Column layout/padding and Tag32 dictionary fast path**: no hotspot in the
+  top benches; columnar chunks are 64-wide and dictionary lookups happen during
+  JSON resolve/projection only.
+- **Join probe batching/prefetch**: single-key probe is now 25.7 µs end-to-end
+  for the benchmark; further prefetching is low-return at ~15 ns/probed row.
+- **p99 in core**: criterion reports distributions but not tail percentiles;
+  the CI smoke baseline uses medians and the loadgen covers p90/p99/p999.
+
+## Reproducing the final numbers
+
+```sh
+# Criterion baseline (updates baseline.json from this machine)
+MEMSIERVE_BENCH_SAMPLE_SIZE=10 MEMSIERVE_BENCH_MEASUREMENT_TIME=1 \
+MEMSIERVE_BENCH_WARMUP_TIME=0.5 cargo bench --bench core
+
+# Loadgen filter c=1,4,16 on the 1M/10k fixture
+make loadgen
+
+# Loadgen join query
+make loadgen LOADGEN_ARGS="-query-file target/loadgen-data/join-query.json -c 1 -n 3000 -warmup 200"
+```
