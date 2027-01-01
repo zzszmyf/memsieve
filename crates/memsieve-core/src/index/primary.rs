@@ -251,7 +251,7 @@ impl PrimaryIndex {
                 got: key_cols.len(),
             });
         }
-        for (col, &expected) in key_cols.iter().enumerate() {
+        for col in 0..key_cols.len() {
             let actual = store
                 .schema()
                 .column_type_at(col)
