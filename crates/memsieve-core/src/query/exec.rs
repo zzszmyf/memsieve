@@ -336,6 +336,15 @@ const STREAM_COST_FACTOR: f64 = 8.0;
 /// limits / high pass rates.
 const MAX_STREAM_CHECKS: f64 = 8_000.0;
 
+/// Assumed pass rate of one residual (non-indexed) predicate per candidate
+/// check. Residuals have no cardinality estimate; an optimistic 0.5 made the
+/// planner stream a three-index conjunction with a `bid` range residual at 20M
+/// rows (actual pass rate ~0.3 after the indexed filters, ~43k checks → 4.5 ms
+/// at limit 100 vs 3.0 ms full intersection). Be pessimistic: residual
+/// evaluation is per-candidate work, which is exactly what streaming tries to
+/// avoid.
+const RESIDUAL_PASS_RATE: f64 = 0.1;
+
 fn should_stream(local: &Table, plan: &Plan, needed: usize, _strategy: ExecStrategy) -> bool {
     #[cfg(test)]
     if _strategy == ExecStrategy::ForceFull {
@@ -381,11 +390,11 @@ fn should_stream(local: &Table, plan: &Plan, needed: usize, _strategy: ExecStrat
         }
         pass_rate *= sel;
     }
-    // Residual predicates have no cardinality estimate; assume each halves the
-    // pass rate so low-selectivity residuals make us prefer full intersection
-    // (which evaluates residuals only on the final candidate set).
+    // Residual predicates have no cardinality estimate; assume each passes
+    // only `RESIDUAL_PASS_RATE` of candidates so residuals push us toward full
+    // intersection (which evaluates them only on the final candidate set).
     let residual_count = plan.predicates.iter().filter(|p| p.index.is_none()).count();
-    let residual_pass = 0.5f64.powi(residual_count.min(8) as i32);
+    let residual_pass = RESIDUAL_PASS_RATE.powi(residual_count.min(8) as i32);
     let expected_checks = (needed as f64) / (pass_rate * residual_pass).max(1e-12);
     expected_checks <= MAX_STREAM_CHECKS
         && expected_checks * STREAM_COST_FACTOR <= dp.estimate as f64
