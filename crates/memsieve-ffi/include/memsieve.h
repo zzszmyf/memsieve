@@ -11,6 +11,154 @@
 #include <stdlib.h>
 
 /**
+ * Error codes returned by all fallible `ms_*` functions.
+ *
+ * Functions return `int` carrying one of these values; `MS_OK` is success.
+ */
+typedef enum ms_error_code {
+  /**
+   * Success.
+   */
+  MS_OK = 0,
+  /**
+   * A pointer argument was null, or a string argument was empty when not
+   * allowed.
+   */
+  MS_ERR_INVALID_ARG = 1,
+  /**
+   * An input string was not valid UTF-8.
+   */
+  MS_ERR_UTF8 = 2,
+  /**
+   * Schema JSON was malformed or failed validation.
+   */
+  MS_ERR_SCHEMA = 3,
+  /**
+   * Query JSON was malformed or failed during planning/execution.
+   */
+  MS_ERR_QUERY = 4,
+  /**
+   * `ms_table_create` was called for a table that already exists.
+   */
+  MS_ERR_TABLE_EXISTS = 5,
+  /**
+   * The referenced table does not exist.
+   */
+  MS_ERR_TABLE_NOT_FOUND = 6,
+  /**
+   * Batch JSON was malformed or an operation was rejected.
+   */
+  MS_ERR_BATCH = 7,
+  /**
+   * An NDJSON input line failed to parse or validate.
+   */
+  MS_ERR_LOAD = 8,
+  /**
+   * An I/O error occurred while loading an NDJSON file.
+   */
+  MS_ERR_IO = 9,
+  /**
+   * A panic was caught at the FFI boundary.
+   */
+  MS_ERR_PANIC = 10,
+  /**
+   * Unexpected internal error (e.g. an interior NUL in a result string or
+   * an internal serialization failure).
+   */
+  MS_ERR_INTERNAL = 11,
+} ms_error_code;
+
+/**
+ * Opaque engine handle. Create with [`ms_engine_new`], destroy with
+ * [`ms_engine_free`].
+ *
+ */
+typedef struct ms_engine_t ms_engine_t;
+
+/**
+ * Applies a JSON write batch to `table`.
+ *
+ * The batch JSON is `{"ops":[{"op":"upsert","row":{...}},...]}`; see
+ * `docs/api.md`. On success a new catalog generation is published. On error
+ * the published catalog and generation are unchanged.
+ *
+ * # Safety
+ * `engine` must be a live handle; `table` and `batch_json` must be
+ * NUL-terminated UTF-8 strings.
+ */
+int ms_apply_batch(struct ms_engine_t *engine, const char *table, const char *batch_json);
+
+/**
+ * Destroys an engine handle. Null is a no-op.
+ *
+ * # Safety
+ * `engine` must be null or a handle returned by `ms_engine_new` that has not
+ * been freed, and no other call may be using it concurrently.
+ */
+void ms_engine_free(struct ms_engine_t *engine);
+
+/**
+ * Creates an engine handle.
+ *
+ * `schema_json` must be a table schema JSON object, or an empty string to
+ * create an engine with no tables. On failure returns a null pointer and
+ * sets the thread-local last error.
+ *
+ * # Safety
+ * `schema_json` must be null or a valid NUL-terminated UTF-8 string.
+ */
+struct ms_engine_t *ms_engine_new(const char *schema_json);
+
+/**
+ * Returns the thread-local last error message.
+ *
+ * The returned pointer is borrowed and valid until the next `ms_*` call on
+ * the same thread that sets or clears the last error. When no error is set it
+ * points to an empty string.
+ */
+const char *ms_last_error(void);
+
+/**
+ * Returns the thread-local last error code (`MS_OK` when no error is set).
+ */
+int ms_last_error_code(void);
+
+/**
+ * Loads an NDJSON file into an existing table.
+ *
+ * On success the table and dictionary are published atomically in a new
+ * catalog generation. On any error the published catalog is unchanged.
+ *
+ * # Safety
+ * `engine` must be a live handle; `table` and `path` must be NUL-terminated
+ * UTF-8 strings.
+ */
+int ms_load_ndjson(struct ms_engine_t *engine, const char *table, const char *path);
+
+/**
+ * Executes a JSON query request and returns a heap-allocated JSON response.
+ *
+ * On success returns a string that must be released with `ms_string_free`.
+ * On error returns null and sets the thread-local last error.
+ *
+ * # Safety
+ * `engine` must be a live handle; `req_json` must be a NUL-terminated UTF-8
+ * string.
+ */
+char *ms_query_json(struct ms_engine_t *engine, const char *req_json);
+
+/**
+ * Returns engine statistics as a heap-allocated JSON string.
+ *
+ * On success returns a string that must be released with `ms_string_free`.
+ * On error returns null and sets the thread-local last error.
+ *
+ * # Safety
+ * `engine` must be a live handle.
+ */
+char *ms_stats_json(struct ms_engine_t *engine);
+
+/**
  * Frees a string previously returned by this library. Null is a no-op.
  *
  * # Safety
@@ -18,6 +166,18 @@
  * string, or null, and must not be freed twice.
  */
 void ms_string_free(char *ptr);
+
+/**
+ * Creates a table from a schema JSON object.
+ *
+ * Returns `MS_OK` or an error code (`MS_ERR_SCHEMA`, `MS_ERR_TABLE_EXISTS`,
+ * ...). The error message is available from `ms_last_error`.
+ *
+ * # Safety
+ * `engine` must be a live handle; `table_json` must be a NUL-terminated
+ * UTF-8 string.
+ */
+int ms_table_create(struct ms_engine_t *engine, const char *table_json);
 
 /**
  * Returns the engine version as a static NUL-terminated string.

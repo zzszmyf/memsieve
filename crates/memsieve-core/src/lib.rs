@@ -19,7 +19,9 @@ pub mod store;
 pub mod table;
 pub mod value;
 
-pub use engine::{Catalog, Engine, EngineError, EngineStats, GcStats, Snapshot, TableSnapshot};
+pub use engine::{
+    Catalog, Engine, EngineError, EngineStats, GcStats, LoadEngineError, Snapshot, TableSnapshot,
+};
 pub use schema::{ClusterKey, ColumnType, SchemaError, TableSchema, TableSchemaBuilder};
 
 /// Engine version reported by FFI and `/metrics`.

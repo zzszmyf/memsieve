@@ -11,4 +11,11 @@ repository = "https://github.com/zzszmyf/memsieve"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# The FFI boundary uses catch_unwind so panics are contained and reported as
+# MS_ERR_PANIC instead of unwinding into Go/C; unwinding must therefore stay
+# enabled in release builds. The core hot path never panics on user input.
+panic = "unwind"
+# Work around a macOS ld-prime / rustc strip bug that produces a dylib with a
+# mis-aligned LINKEDIT string pool ("mis-aligned LINKEDIT string pool" when
+# linking consumers against libmemsieve_ffi.dylib).
+strip = "none"

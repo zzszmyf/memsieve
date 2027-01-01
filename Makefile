@@ -1,11 +1,14 @@
-.PHONY: build test bench fmt lint clean go-build ffi-build header header-check loadgen ci
+.PHONY: build test bench fmt lint clean go-build go-test ffi-build ffi-test header header-check loadgen ci
 
 build:
 	cargo build --workspace
 
 test:
 	cargo test --workspace
-	cd go && go test ./...
+
+# Run Go tests (builds/stages the Rust FFI library first).
+go-test: ffi-build
+	cd go && go test -race ./...
 
 fmt:
 	cargo fmt --all -- --check
@@ -23,6 +26,10 @@ go-build:
 # Cross-compile with e.g. `make ffi-build TARGET=x86_64-unknown-linux-gnu`.
 ffi-build:
 	./scripts/build-ffi.sh $(TARGET)
+
+# Compile and run the C smoke test against the static and shared libraries.
+ffi-test: ffi-build
+	./scripts/test-ffi-c.sh
 
 # Regenerate crates/memsieve-ffi/include/memsieve.h from Rust (requires cbindgen).
 header:
@@ -49,4 +56,4 @@ clean:
 	rm -f go/bin/*
 
 # Local equivalent of CI (.github/workflows/ci.yml); requires cbindgen.
-ci: fmt lint header-check test ffi-build
+ci: fmt lint header-check test ffi-build ffi-test go-test

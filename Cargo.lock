@@ -263,6 +263,8 @@ name = "memsieve-ffi"
 version = "0.1.0"
 dependencies = [
  "memsieve-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

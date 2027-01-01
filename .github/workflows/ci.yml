@@ -70,15 +70,18 @@ jobs:
           key: go-${{ runner.os }}-${{ hashFiles('go/go.sum', 'go/go.mod') }}
           restore-keys: go-${{ runner.os }}-
 
-      - name: Build FFI library
-        run: cargo build -p memsieve-ffi --release
+      - name: Build and stage FFI library (static + shared + header)
+        run: ./scripts/build-ffi.sh
+
+      - name: C ABI smoke test (static + shared)
+        run: ./scripts/test-ffi-c.sh
 
       - name: Go build, vet and test
         working-directory: go
         run: |
           go build ./...
           go vet ./...
-          go test ./...
+          go test -race ./...
 
   header:
     name: header (cbindgen)

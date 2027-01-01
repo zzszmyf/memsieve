@@ -247,3 +247,76 @@ fn stale_snapshot_freed_when_last_reader_drops() {
     assert_eq!(gc.live_snapshots, 1);
     assert_eq!(engine.gc().pruned, 0);
 }
+
+#[test]
+fn load_ndjson_file_publishes_table_and_dictionary_atomically() {
+    use memsieve_core::engine::LoadEngineError;
+    use memsieve_core::loader::LoadError;
+
+    let tag_schema = TableSchema::builder("tags")
+        .columns([("id", ColumnType::U64), ("tag", ColumnType::Tag32)])
+        .primary_key(["id"])
+        .build()
+        .unwrap();
+    let engine = Engine::new();
+    engine.create_table(tag_schema).unwrap();
+    let before = engine.snapshot();
+
+    let path = std::env::temp_dir().join(format!(
+        "memsieve-engine-load-{}.ndjson",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        "{\"id\":1,\"tag\":\"a\"}\n{\"id\":2,\"tag\":\"b\"}\n",
+    )
+    .unwrap();
+
+    let stats = engine.load_ndjson_file("tags", &path).unwrap();
+    assert_eq!(stats.rows, 2);
+    assert_eq!(engine.stats().generation, 2);
+    assert_eq!(engine.snapshot().table("tags").unwrap().live_count(), 2);
+    // The dictionary now resolves both tags and queries can filter on them.
+    let out = engine
+        .query_json(r#"{"table":"tags","filters":[{"col":"tag","op":"eq","value":"a"}]}"#)
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ids"], json!([0]));
+    // Old snapshot remains unchanged.
+    assert_eq!(before.generation(), 1);
+    assert_eq!(before.table("tags").unwrap().live_count(), 0);
+    assert!(before.dictionary().is_empty());
+
+    // Missing table is reported without publishing.
+    let missing = engine.load_ndjson_file("missing", &path).unwrap_err();
+    assert!(matches!(
+        missing,
+        LoadEngineError::TableNotFound(ref name) if name == "missing"
+    ));
+    assert_eq!(engine.stats().generation, 2);
+
+    // A malformed file leaves the published catalog untouched.
+    let bad = std::env::temp_dir().join(format!(
+        "memsieve-engine-load-bad-{}.ndjson",
+        std::process::id()
+    ));
+    std::fs::write(&bad, "{\"id\":3,\"tag\":\"c\"}\nnot json\n").unwrap();
+    let err = engine.load_ndjson_file("tags", &bad).unwrap_err();
+    assert!(matches!(
+        err,
+        LoadEngineError::Load(LoadError::Line { line: 2, .. })
+    ));
+    assert_eq!(engine.stats().generation, 2);
+    assert_eq!(engine.snapshot().table("tags").unwrap().live_count(), 2);
+    assert!(engine.snapshot().dictionary().lookup("c").is_none());
+
+    // Missing file maps to I/O error.
+    let io_err = engine
+        .load_ndjson_file("tags", path.with_extension("does-not-exist"))
+        .unwrap_err();
+    assert!(matches!(io_err, LoadEngineError::Load(LoadError::Io(_))));
+    assert_eq!(engine.stats().generation, 2);
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&bad);
+}

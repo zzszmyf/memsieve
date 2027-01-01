@@ -20,6 +20,7 @@
 //!   last reader drops its `Arc`.
 
 use crate::batch::{ApplyStats, WriteBatch};
+use crate::loader::{load_ndjson_file as load_ndjson_from_path, LoadError, LoadStats};
 use crate::query::{execute_request, QueryError, QueryRequest, QueryResult};
 use crate::schema::TableSchema;
 use crate::table::{Table, TableError};
@@ -27,6 +28,7 @@ use crate::value::Dictionary;
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -222,6 +224,17 @@ pub enum EngineError {
     Query(#[from] QueryError),
 }
 
+/// Errors returned by [`Engine::load_ndjson_file`].
+#[derive(Debug, thiserror::Error)]
+pub enum LoadEngineError {
+    /// No table with this name exists in the current snapshot.
+    #[error("table '{0}' not found")]
+    TableNotFound(String),
+    /// Underlying NDJSON loading error.
+    #[error(transparent)]
+    Load(#[from] LoadError),
+}
+
 /// Engine statistics snapshot safe to expose to the FFI/Go metrics layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStats {
@@ -392,6 +405,39 @@ impl Engine {
         let next = Arc::new(next);
         self.publish(next);
         self.applied_batches.fetch_add(1, Ordering::Release);
+        Ok(stats)
+    }
+
+    /// Loads NDJSON rows from `path` into an existing table and publishes a
+    /// new catalog generation containing both the updated table and the
+    /// extended `Tag32` dictionary.
+    ///
+    /// The load runs on private copies of the table and dictionary; on any
+    /// error (missing table, I/O failure, malformed line, duplicate key) the
+    /// published catalog, its dictionary and `generation` are unchanged
+    /// (all-or-nothing, unlike the streaming low-level loader). On success
+    /// both the table and the dictionary are published atomically at
+    /// `generation + 1`.
+    pub fn load_ndjson_file(
+        &self,
+        table: &str,
+        path: impl AsRef<Path>,
+    ) -> Result<LoadStats, LoadEngineError> {
+        let _guard = self.lock_writer();
+        let current = self.catalog.load_full();
+        let snapshot = current
+            .tables
+            .get(table)
+            .ok_or_else(|| LoadEngineError::TableNotFound(table.to_string()))?;
+        let mut next_table = snapshot.table().clone();
+        let mut dict = current.dictionary().clone();
+        let stats = load_ndjson_from_path(&mut next_table, &mut dict, path)?;
+        let mut next = (*current).clone().bump();
+        next.tables
+            .insert(table.to_string(), Arc::new(TableSnapshot::new(next_table)));
+        next.dictionary = Arc::new(dict);
+        let next = Arc::new(next);
+        self.publish(next);
         Ok(stats)
     }
 
