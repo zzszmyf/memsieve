@@ -5,7 +5,10 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod column;
 pub mod schema;
+pub mod store;
+pub mod value;
 
 pub use schema::{ClusterKey, ColumnType, SchemaError, TableSchema, TableSchemaBuilder};
 
