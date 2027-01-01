@@ -1,0 +1,9 @@
+[package]
+name = "memsieve-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "In-memory table engine: columnar storage, bitmap indexes, filters, joins and snapshots"
+
+[dependencies]

@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+/data/
+*.bin
+*.ndjson
+.DS_Store
+go/bin/
+/memsieve-server

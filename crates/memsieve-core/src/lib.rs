@@ -1,0 +1,9 @@
+//! memsieve-core: in-memory table engine for microsecond-level filtering,
+//! lookup joins and incremental updates.
+//!
+//! See `docs/design.md` for the architecture and data model.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+/// Engine version reported by FFI and `/metrics`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
