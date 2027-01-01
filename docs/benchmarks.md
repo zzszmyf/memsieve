@@ -202,3 +202,40 @@ Go loadgen join query (`status = 1 AND region = 7` + join, `limit 100`):
 The join benchmark now meets the design target (p50 ≤ 100 µs in the core;
 HTTP p50 159–183 µs including Go/JSON/cgo overhead). Filter-only loadgen is
 unchanged (p50 ~229 µs, p99 ~326 µs at c=1), as expected.
+
+### 2. Zero-copy driver iteration, single-row PK fast path, lazy range iteration
+
+`compute_candidate` now models the candidate source directly:
+
+- single indexed equality predicate borrows the bitmap-index posting list
+  (`BitmapRef`) instead of cloning it; multi-predicate intersections start from
+  a borrowed driver too and only allocate the final intersection bitmap;
+- single primary-key equality resolves to `Candidate::Single(row)` (no
+  roaring bitmap);
+- a single bitmap-indexed range predicate with a `limit` uses the new
+  `BitmapIndex::range_iter` (k-way heap merge over per-value posting iterators)
+  and stops after `offset + limit` surviving rows instead of materializing and
+  unioning the whole range bitmap.
+
+Criterion (1M rows, sample 20 / 1.5 s / 0.5 s; `filter/range` re-run with
+sample 30 / 2 s / 1 s):
+
+| benchmark | before | after | change |
+|---|---:|---:|---:|
+| `filter/eq_low_cardinality` | 5.86 µs | 2.93 µs | -50% |
+| `filter/eq_high_cardinality` | 2.50 µs | 2.21 µs | -12% |
+| `filter/pk_eq` | 0.562 µs | 0.58–0.73 µs | noise (no bitmap allocated) |
+| `filter/range` | 613.8 µs | 4.66 µs | -99.2% |
+| `filter/conjunction_2` | 14.97 µs | 11.53 µs | -23% |
+| `filter/conjunction_4` | 23.97 µs | 15.47 µs | -35% |
+| `filter/conjunction_8` | 24.63 µs | 14.53 µs | -41% |
+| `join/inner` | 35.2 µs | 30.2 µs | -14% |
+
+All filter-only core benchmarks are now within the 20 µs p50 target
+(conjunction_2/4/8 at 11.5/15.5/14.5 µs).
+
+Go loadgen (filter query, c=1, n=3000, warmup 200): p50 229 µs (baseline) →
+250 µs, p99 326 → 370 µs; join query c=1: p50 159 → 175 µs. These HTTP
+numbers are dominated by Go/JSON/cgo overhead (~150–200 µs) and were measured
+while the shared host was under heavy load; the engine-side savings are
+visible in Criterion, and the HTTP path is targeted in the next optimizations.

@@ -31,72 +31,85 @@ fn bound_from(b: &Option<(Value, bool)>) -> Bound<Value> {
     }
 }
 
-fn eval_indexed(
+enum Eval<'a> {
+    /// Borrowed posting list from a bitmap index (no clone).
+    Borrowed(&'a RoaringBitmap),
+    /// Freshly materialized bitmap (IN, range, cluster, primary hash).
+    Owned(RoaringBitmap),
+}
+
+/// Evaluates a primary-key equality predicate to at most one live row id.
+fn eval_primary_row(
     local: &Table,
     compiled: &CompiledPredicate,
+) -> Result<Option<RowId>, QueryError> {
+    let pk = local.schema().primary_key_columns();
+    let key_values: Vec<Value> = match compiled {
+        CompiledPredicate::Eq { col, value } => {
+            if pk.len() != 1 || pk[0] != *col {
+                return Err(QueryError::InvalidQuery(
+                    "primary hash predicate does not match key".into(),
+                ));
+            }
+            vec![*value]
+        }
+        CompiledPredicate::CompositeEq { cols, values } => {
+            if cols.len() != pk.len() {
+                return Err(QueryError::InvalidQuery(
+                    "composite key width mismatch".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(pk.len());
+            for &pkc in pk {
+                let pos = cols.iter().position(|&c| c == pkc).ok_or_else(|| {
+                    QueryError::InvalidQuery("composite key column mismatch".into())
+                })?;
+                out.push(values[pos]);
+            }
+            out
+        }
+        _ => {
+            return Err(QueryError::InvalidQuery(
+                "primary hash index used for incompatible predicate".into(),
+            ))
+        }
+    };
+    let row = local
+        .primary_index()
+        .get(&key_values)
+        .map_err(|e| QueryError::Index(e.to_string()))?;
+    Ok(row.filter(|&r| local.store().is_alive(r)))
+}
+
+fn eval_indexed<'a>(
+    local: &'a Table,
+    compiled: &CompiledPredicate,
     idx: IndexKind,
-) -> Result<RoaringBitmap, QueryError> {
+) -> Result<Option<Eval<'a>>, QueryError> {
     match idx {
         IndexKind::Bitmap { column } => {
             let bm = local.bitmap_index_for_column(column).ok_or_else(|| {
                 QueryError::InvalidQuery(format!("missing bitmap index on column {column}"))
             })?;
             match compiled {
-                CompiledPredicate::Eq { value, .. } => {
-                    Ok(bm.eq_bitmap(*value).cloned().unwrap_or_default())
-                }
-                CompiledPredicate::In { values, .. } => Ok(bm.in_bitmap(values)),
-                CompiledPredicate::Range { lo, hi, .. } => {
-                    Ok(bm.range_bitmap(bound_from(lo), bound_from(hi)))
-                }
+                CompiledPredicate::Eq { value, .. } => Ok(bm.eq_bitmap(*value).map(Eval::Borrowed)),
+                CompiledPredicate::In { values, .. } => Ok(Some(Eval::Owned(bm.in_bitmap(values)))),
+                CompiledPredicate::Range { lo, hi, .. } => Ok(Some(Eval::Owned(
+                    bm.range_bitmap(bound_from(lo), bound_from(hi)),
+                ))),
                 _ => Err(QueryError::InvalidQuery(
                     "bitmap index used for incompatible predicate".into(),
                 )),
             }
         }
         IndexKind::PrimaryHash => {
-            let pk = local.schema().primary_key_columns();
-            let key_values: Vec<Value> = match compiled {
-                CompiledPredicate::Eq { col, value } => {
-                    if pk.len() != 1 || pk[0] != *col {
-                        return Err(QueryError::InvalidQuery(
-                            "primary hash predicate does not match key".into(),
-                        ));
-                    }
-                    vec![*value]
-                }
-                CompiledPredicate::CompositeEq { cols, values } => {
-                    if cols.len() != pk.len() {
-                        return Err(QueryError::InvalidQuery(
-                            "composite key width mismatch".into(),
-                        ));
-                    }
-                    let mut out = Vec::with_capacity(pk.len());
-                    for &pkc in pk {
-                        let pos = cols.iter().position(|&c| c == pkc).ok_or_else(|| {
-                            QueryError::InvalidQuery("composite key column mismatch".into())
-                        })?;
-                        out.push(values[pos]);
-                    }
-                    out
-                }
-                _ => {
-                    return Err(QueryError::InvalidQuery(
-                        "primary hash index used for incompatible predicate".into(),
-                    ))
-                }
+            let row = eval_primary_row(local, compiled)?;
+            let Some(r) = row else {
+                return Ok(None);
             };
-            let row = local
-                .primary_index()
-                .get(&key_values)
-                .map_err(|e| QueryError::Index(e.to_string()))?;
             let mut bm = RoaringBitmap::new();
-            if let Some(r) = row {
-                if local.store().is_alive(r) {
-                    bm.insert(r);
-                }
-            }
-            Ok(bm)
+            bm.insert(r);
+            Ok(Some(Eval::Owned(bm)))
         }
         IndexKind::Cluster { index } => {
             let ci = local
@@ -119,7 +132,7 @@ fn eval_indexed(
             let iter = ci
                 .seek_group(&hash_values)
                 .map_err(|e| QueryError::Index(e.to_string()))?;
-            Ok(iter.collect())
+            Ok(Some(Eval::Owned(iter.collect())))
         }
         IndexKind::Residual => Err(QueryError::InvalidQuery(
             "residual predicate has no index".into(),
@@ -127,26 +140,118 @@ fn eval_indexed(
     }
 }
 
-fn compute_candidate(local: &Table, plan: &Plan) -> Result<Option<RoaringBitmap>, QueryError> {
+/// Candidate row source produced by the planner's indexed predicates.
+enum Candidate<'a> {
+    /// Indexed predicates provably match no rows.
+    Empty,
+    /// Single-row primary-key lookup (no bitmap allocated).
+    Single(RowId),
+    /// Borrowed posting list (driver equality, single predicate).
+    BitmapRef(&'a RoaringBitmap),
+    /// Owned intersection/union bitmap.
+    BitmapOwned(RoaringBitmap),
+    /// Lazy ascending merge over a bitmap-indexed range (limit pushdown).
+    Range(crate::index::bitmap::RangeMergeIter<'a>),
+    /// No indexed predicates: scan all live rows.
+    All,
+}
+
+fn compute_candidate<'a>(
+    local: &'a Table,
+    plan: &Plan,
+    prefer_lazy_range: bool,
+) -> Result<Candidate<'a>, QueryError> {
     if plan.intersection_order.is_empty() {
-        return Ok(None);
+        return Ok(Candidate::All);
     }
-    let mut candidate: Option<RoaringBitmap> = None;
-    for &i in &plan.intersection_order {
+    if plan.intersection_order.len() == 1 {
+        let pp = &plan.predicates[plan.intersection_order[0]];
+        let idx = pp
+            .index
+            .ok_or_else(|| QueryError::InvalidQuery("indexed predicate missing index".into()))?;
+        match (&pp.compiled, idx) {
+            (_, IndexKind::PrimaryHash) => {
+                return Ok(match eval_primary_row(local, &pp.compiled)? {
+                    Some(row) => Candidate::Single(row),
+                    None => Candidate::Empty,
+                });
+            }
+            (CompiledPredicate::Range { lo, hi, .. }, IndexKind::Bitmap { column })
+                if prefer_lazy_range =>
+            {
+                let bm = local.bitmap_index_for_column(column).ok_or_else(|| {
+                    QueryError::InvalidQuery(format!("missing bitmap index on column {column}"))
+                })?;
+                return Ok(Candidate::Range(
+                    bm.range_iter(bound_from(lo), bound_from(hi)),
+                ));
+            }
+            _ => {}
+        }
+    }
+    let mut borrowed: Option<&'a RoaringBitmap> = None;
+    let mut owned: Option<RoaringBitmap> = None;
+    for (pos, &i) in plan.intersection_order.iter().enumerate() {
         let pp = &plan.predicates[i];
         let idx = pp
             .index
             .ok_or_else(|| QueryError::InvalidQuery("indexed predicate missing index".into()))?;
-        let bm = eval_indexed(local, &pp.compiled, idx)?;
-        candidate = Some(match candidate {
-            None => bm,
-            Some(cur) => cur & bm,
-        });
-        if candidate.as_ref().is_some_and(|c| c.is_empty()) {
-            return Ok(Some(RoaringBitmap::new()));
+        let Some(eval) = eval_indexed(local, &pp.compiled, idx)? else {
+            return Ok(Candidate::Empty);
+        };
+        match eval {
+            Eval::Borrowed(b) => match (borrowed.take(), owned.take()) {
+                (Some(rb), _) => {
+                    let inter = rb & b;
+                    if inter.is_empty() {
+                        return Ok(Candidate::Empty);
+                    }
+                    owned = Some(inter);
+                }
+                (None, Some(ob)) => {
+                    let inter = &ob & b;
+                    if inter.is_empty() {
+                        return Ok(Candidate::Empty);
+                    }
+                    owned = Some(inter);
+                }
+                (None, None) => {
+                    debug_assert!(pos == 0);
+                    borrowed = Some(b);
+                }
+            },
+            Eval::Owned(b) => {
+                if b.is_empty() {
+                    return Ok(Candidate::Empty);
+                }
+                match (borrowed.take(), owned.take()) {
+                    (Some(rb), _) => {
+                        let inter = rb & &b;
+                        if inter.is_empty() {
+                            return Ok(Candidate::Empty);
+                        }
+                        owned = Some(inter);
+                    }
+                    (None, Some(ob)) => {
+                        let inter = &ob & &b;
+                        if inter.is_empty() {
+                            return Ok(Candidate::Empty);
+                        }
+                        owned = Some(inter);
+                    }
+                    (None, None) => {
+                        debug_assert!(pos == 0);
+                        owned = Some(b);
+                    }
+                }
+            }
         }
     }
-    Ok(candidate)
+    Ok(match (borrowed, owned) {
+        (Some(b), _) => Candidate::BitmapRef(b),
+        (None, Some(o)) if !o.is_empty() => Candidate::BitmapOwned(o),
+        _ => Candidate::Empty,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,7 +385,7 @@ pub fn execute_with_scratch(
     scratch.pairs.clear();
 
     if query.limit != Some(0) {
-        let candidate = compute_candidate(local, &plan)?;
+        let mut candidate = compute_candidate(local, &plan, query.limit.is_some())?;
         let residual: Vec<&CompiledPredicate> = plan
             .predicates
             .iter()
@@ -319,16 +424,34 @@ pub fn execute_with_scratch(
             out_pairs.push(pair);
             Ok(query.limit.is_some_and(|l| out_pairs.len() >= l))
         };
-        match &candidate {
-            Some(bm) if !bm.is_empty() => {
+        match &mut candidate {
+            Candidate::Empty => {}
+            Candidate::Single(row) => {
+                let row = *row;
+                accept(row)?;
+            }
+            Candidate::BitmapRef(bm) => {
                 for row in bm.iter() {
                     if accept(row)? {
                         break;
                     }
                 }
             }
-            Some(_) => {}
-            None => {
+            Candidate::BitmapOwned(bm) => {
+                for row in bm.iter() {
+                    if accept(row)? {
+                        break;
+                    }
+                }
+            }
+            Candidate::Range(iter) => {
+                for row in iter {
+                    if accept(row)? {
+                        break;
+                    }
+                }
+            }
+            Candidate::All => {
                 for row in local.store().iter_live() {
                     if accept(row)? {
                         break;
