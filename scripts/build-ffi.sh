@@ -122,6 +122,19 @@ mkdir -p "$DIST_INCLUDE" "$DIST_LIB"
 rm -f "$DIST_LIB"/libmemsieve_ffi.a "$DIST_LIB"/libmemsieve_ffi.so \
       "$DIST_LIB"/libmemsieve_ffi.dylib "$DIST_LIB"/libmemsieve_ffi.dll
 cp "$HEADER_SRC" "$DIST_INCLUDE/memsieve.h"
+
+# Stamp the staged header with the static library hash. cgo tracks included
+# headers, so a changed Rust library invalidates the Go build cache and forces
+# dependent Go binaries (memsieve-server / loadgen / tests) to relink. Without
+# this, plain `go build` keeps a cached binary linked against the old archive.
+if command -v sha256sum >/dev/null 2>&1; then
+  LIB_SHA="$(sha256sum "$STATIC_LIB" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+  LIB_SHA="$(shasum -a 256 "$STATIC_LIB" | awk '{print $1}')"
+else
+  LIB_SHA="$(openssl dgst -sha256 "$STATIC_LIB" | awk '{print $NF}')"
+fi
+printf '\n/* memsieve static library sha256: %s */\n' "$LIB_SHA" >> "$DIST_INCLUDE/memsieve.h"
 cp "$STATIC_LIB" "$DIST_LIB/libmemsieve_ffi.a"
 cp "$SHARED_LIB" "$DIST_LIB/libmemsieve_ffi.$SHARED_EXT"
 
