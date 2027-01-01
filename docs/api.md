@@ -198,6 +198,9 @@ Format (same as `crates/memsieve-core/API.md`):
 - Column types: `u32`, `u64`, `i64`, `f64`, `bool`, `tag32`. Deserialization
   accepts lowercase and the PascalCase alias (`U32`, `U64`, `I64`, `F64`,
   `Bool`, `Tag32`).
+- `name`: string used as the table key. The core does not validate its format
+  (even an empty name is accepted by the C ABI), so callers should set a
+  non-empty identifier; the Go HTTP layer enforces identifier rules (below).
 - `columns`: required, non-empty; names non-empty and unique.
 - `primary_key`: required, exactly one declaration; accepts a string (`"id"`)
   or an array; columns non-empty, unique and existing.

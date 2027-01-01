@@ -89,12 +89,18 @@ allocator).
   handle and scalar signatures, keeping the ABI small and stable.
 - **Performance cost**: each query crosses the boundary twice as text
   (Go/other client marshals request → Rust parses; Rust serializes response →
-  caller parses). For microsecond queries the JSON codec and cgo call can
-  dominate the latency; the `ids` fast path returns a compact id array, and
-  tests/goldens keep payloads small, but a binary protocol would be faster
-  for large `rows` responses or high query rates. This is an accepted v0.1.0
-  trade-off; the engine's typed Rust API remains available for embedding
-  without JSON.
+  caller parses). Measured (#21, 1M rows, `limit 100`): `Engine::query_json`
+  costs +0.38–2.10 µs over the typed `Engine::query` path (conjunction_2
+  12.07 vs 10.47 µs, pk_eq 0.775 vs 0.392 µs, join_inner 27.95 vs 25.85 µs),
+  i.e. <1% of the ~150–240 µs HTTP loadgen latency. Pre-sized result
+  serialization (`serde_json::to_writer` into a capacity-estimated buffer)
+  shaved ~1–2%. The dominant HTTP cost is the Go layer's double JSON
+  conversion (marshal typed request → Rust parse; parse response JSON) plus
+  middleware, not the wire format itself, so a binary protocol is not
+  justified for v0.1.0; it remains the largest follow-up if HTTP p50/p99
+  targets become blocking (see `docs/benchmarks.md`). The `ids` fast path
+  returns a compact id array, and the typed Rust API remains available for
+  embedding without JSON.
 - **String-copy semantics**: every request/response is copied across the
   boundary (no zero-copy); result strings must be freed explicitly, so leaks
   are possible for careless foreign callers. The Go wrapper always frees;

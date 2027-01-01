@@ -41,10 +41,17 @@ update, and storing tuples inside index leaves.
 - `eq` and `in` read postings directly (`in` unions them); no row scanning.
 - **Range queries and range estimates union/sum matching distinct values'
   postings** (`range_bitmap`, `estimate_range`) by iterating the value map.
-  The separate sorted `(value, RowId)` array used earlier was removed in #15
-  because it dominated both memory and update/maintenance cost; the union of
-  roaring bitmaps is fast in practice (measured range p50 1.02 ms vs 7.49 ms
-  at 1M rows / 10k distinct, and index footprint ~4.9 MiB vs ~20.2 MiB).
+  For a range that is the sole indexed predicate with a `limit`, the executor
+  instead uses `range_iter` — a lazy k-way binary-heap merge over the matching
+  values' posting iterators — so only the prefix needed for `offset + limit`
+  is visited (criterion `filter/range` 4.66 µs vs 613.8 µs for full union in
+  #21). The separate sorted `(value, RowId)` array used earlier was removed in
+  #15 because it dominated both memory and update/maintenance cost; the union
+  of roaring bitmaps is fast in practice (index footprint ~4.9 MiB vs
+  ~20.2 MiB).
+- Single-predicate equality borrows the posting bitmap without cloning in the
+  executor; multi-predicate intersections start from a borrowed driver and
+  allocate only the resulting intersection bitmap (#21).
 - The planner uses **exact** posting statistics: `cardinality(value)` for
   `eq`, sum of distinct-value posting lengths capped at live rows for `in`,
   and sum of posting lengths of matching values for `range`.
