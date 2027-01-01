@@ -204,3 +204,20 @@ FFI/Go tests can reuse the same NDJSON files and expected responses.
 - Memory ordering: `ArcSwap::store` is a release-store and `load_full` an
   acquire-load; the immutable catalog is fully constructed before publish and
   never mutated afterwards, so readers observe a consistent snapshot.
+
+### Batch apply semantics on `Engine`
+
+- `Engine::apply_batch(table, WriteBatch) -> Result<ApplyStats, EngineError>`
+  clones the current table snapshot, applies the batch with the sequential
+  last-wins semantics documented above, and publishes a new catalog at
+  `generation + 1`. On any error (bad row width/type, invalid key, missing
+  table) the clone is discarded: the published catalog, its data and
+  `generation` are unchanged (all-or-nothing) and `applied_batches` is not
+  incremented. Successful calls, including an empty batch, publish one new
+  generation.
+- Readers that pinned the previous catalog keep observing the previous table
+  snapshot unchanged until they drop their `Arc`. `live_snapshots`,
+  `stale_snapshots` and `gc()` expose retired snapshots; memory is reclaimed
+  automatically once the last reader drops.
+- `Engine::apply_batch` writes no new tag strings; `Tag32` values in batches
+  are dictionary ids.
