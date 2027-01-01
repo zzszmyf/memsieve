@@ -41,12 +41,25 @@ scripts/           dev / bench / loadgen scripts
 ## Quickstart (dev)
 
 ```sh
-# Rust workspace
-cargo build
-cargo test
+# Common one-command targets
+make build        # cargo build --workspace
+make test         # cargo test --workspace + go test ./...
+make fmt lint     # rustfmt/gofmt checks + clippy/go vet
+make go-build     # go build ./...
+make ci           # local CI: fmt, lint, header check, tests, ffi build
 
-# Go service
-cd go && go build ./...
+# FFI artifacts -> dist/include/memsieve.h, dist/lib/libmemsieve_ffi.{a,so,dylib}
+make ffi-build
+# Cross-compile Linux x86_64 from macOS (needs zig + cargo-zigbuild; see script):
+make ffi-build TARGET=x86_64-unknown-linux-gnu
+
+# Regenerate the committed C header after changing crates/memsieve-ffi:
+make header       # requires: cargo install cbindgen --locked --version 0.29.4
+make header-check # verify crates/memsieve-ffi/include/memsieve.h is up to date
 ```
+
+The generated header is committed at `crates/memsieve-ffi/include/memsieve.h`
+and copied to `dist/include/memsieve.h` by `scripts/build-ffi.sh`. `dist/` is
+gitignored for binaries.
 
 Toolchain: Rust stable, Go 1.22+, C toolchain (for cgo / linking the Rust static lib).

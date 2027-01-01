@@ -8,3 +8,6 @@
 .DS_Store
 go/bin/
 /memsieve-server
+
+# FFI / build staging (binaries are not committed; header lives in crates/memsieve-ffi/include)
+/dist/
