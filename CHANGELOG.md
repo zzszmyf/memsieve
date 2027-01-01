@@ -121,8 +121,8 @@ binding and Go HTTP/JSON service.
     limits, metrics).
   - ADRs: 0001 snapshot/MVCC, 0002 bitmap filtering and structural sharing,
     0003 Rust core + Go service, 0004 FFI JSON wire.
-  - `docs/notes/earlier design.md`: what was borrowed from classic in-memory table engines and
-    what was deliberately dropped.
+  - Design notes covering multi-index tables, snapshot/MVCC trade-offs and
+    alternatives considered.
   - `README.md` quickstart, `docs/benchmarks.md`, this `CHANGELOG.md` (#22).
 
 ### Changed

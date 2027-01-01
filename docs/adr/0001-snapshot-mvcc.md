@@ -19,17 +19,15 @@ concurrency design must guarantee:
 - the model is simple enough to reason about and to expose through a C ABI
   and Go HTTP service.
 
-classic in-memory table engines solved the same problem with `version_manager`
-(`version_manager.hpp`): a table or index holds a fixed-size array of version
-slots (`max_ver_num`, typically 2). One writable version is created by the
-single writer, frozen to read-only when complete, and readers switch their
-local pointer to the latest read-only version between operations. When slots
-run out, the manager overwrites the oldest read-only version under the
-assumption that no reader still uses it; COW containers (`CowHashSet`,
-`CowHashClusterSet`/`COW B+ tree`) let versions share structure to make this
-affordable. The comments in `version_manager.hpp` explicitly note that the
-slot bound trades safety (dropping a still-used old version) against memory
-waste, and that readers must periodically refresh to the latest version.
+A classic approach to the same problem is a bounded version-slot array: a
+table or index holds a fixed-size array of version slots (for example two).
+One writable version is created by the single writer, frozen to read-only when
+complete, and readers switch their local pointer to the latest read-only
+version between operations. When slots run out, the manager overwrites the
+oldest read-only version under the assumption that no reader still uses it;
+copy-on-write containers let versions share structure to make this affordable.
+The slot bound trades safety (dropping a still-used old version) against memory
+waste, and requires readers to periodically refresh to the latest version.
 
 ## Decision
 
@@ -73,8 +71,8 @@ snapshots reusing copy-on-write table storage.
   writer prepares a complete new catalog off to the side; readers keep using
   the old one at full speed. There is no reader-writer lock convoy and no
   quiescence protocol.
-- **No assumption about reader durations.** Unlike earlier design's bounded version
-  slots, a slow reader (or an abandoned cgo query after a Go timeout) can pin
+- **No assumption about reader durations.** Unlike a bounded version-slot
+  array, a slow reader (or an abandoned cgo query after a Go timeout) can pin
   an old snapshot for as long as it holds the `Arc`; correctness never
   depends on it refreshing. The trade-off is unbounded (in theory) snapshot
   memory growth if readers or abandoned workers pile up. In the Go service the
@@ -105,11 +103,11 @@ snapshots reusing copy-on-write table storage.
   quiescence management, and is hard to combine with a C ABI where foreign
   callers cannot participate in epochs. `Arc` is idiomatically safe across the
   FFI/Go boundary.
-- **earlier design-style bounded version slot array**: fixed array with
-  overwrite-oldest semantics. Rejected because it silently assumes readers
-  finish within a version window and cannot safely coexist with Go cgo calls
-  that are not cancellable (timed-out queries may still hold a snapshot).
-  Dropping the oldest version while in use would be a use-after-free risk.
+- **Bounded version-slot array with overwrite-oldest semantics**: rejected
+  because it silently assumes readers finish within a version window and
+  cannot safely coexist with Go cgo calls that are not cancellable (timed-out
+  queries may still hold a snapshot). Dropping the oldest version while in use
+  would be a use-after-free risk.
 - **Double-buffered tables with a seqlock**: readers would retry on write;
   long queries starve under frequent batches and join consistency across two
   tables is harder. Immutable whole-catalog snapshots give atomicity across
@@ -120,6 +118,3 @@ snapshots reusing copy-on-write table storage.
 - `crates/memsieve-core/src/engine.rs` — `Catalog`, `Engine`, publish/gc.
 - `crates/memsieve-core/tests/engine.rs`, `tests/engine_batch.rs` — snapshot
   isolation, atomic publish, stale lifecycle.
-- `~/Code/DATABASE/common/earlier design/version_manager.hpp` — earlier design MVCC
-  version slots.
-- [`docs/notes/earlier design.md`](../notes/earlier design.md).

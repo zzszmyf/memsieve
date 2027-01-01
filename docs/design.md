@@ -48,29 +48,28 @@ summarised in §9.
 - No authentication, tenant isolation or multi-writer coordination in the Go
   service.
 
-### Relationship to earlier design / earlier design
+### Design approach
 
-classic in-memory table engines (an early engine, earlier) demonstrated multi-index tables,
-compile-time schemas, copy-on-write data structures, and versioned read
-snapshots for single-writer/multi-reader access. memsieve keeps the ideas and
-replaces the implementation with a cache-friendly Rust core:
+Classic in-memory table engines established a useful pattern: typed schemas
+declared alongside the data, multiple indexes per table, copy-on-write
+structures for cheap snapshots, and versioned read views for single-writer /
+multi-reader access. memsieve adopts those ideas and implements them with a
+cache-friendly Rust core:
 
 - columnar SoA storage with copy-on-write chunked columns instead of COW row
   tuples / B+ tree leaves;
-- SwissTable hash maps (`hashbrown`) for primary keys, sharded copy-on-write
-  instead of earlier COW hash sets;
+- SwissTable hash maps (`hashbrown`) for primary keys, sharded copy-on-write;
 - roaring bitmaps as the primary filter representation plus exact posting
-  statistics, instead of COW B+ trees;
+  statistics;
 - a runtime query planner (smallest estimated cardinality first) instead of
   compile-time template metaprogramming;
-- `ArcSwap` + `Arc` reference-counted immutable snapshots instead of a bounded
-  `VersionManager` slot array;
-- Rust's memory safety and a stable C ABI instead of a C++ template library
-  tied to GCC internals.
+- `ArcSwap` + `Arc` reference-counted immutable snapshots with unbounded
+  reader lifetimes instead of a bounded version-slot array;
+- Rust's memory safety and a stable C ABI instead of a C++ template library.
 
-Details and the list of deliberately dropped earlier design mechanisms are in
-[`docs/notes/earlier design.md`](notes/earlier design.md) and
-[`docs/adr/0001-snapshot-mvcc.md`](adr/0001-snapshot-mvcc.md).
+See [`docs/adr/0001-snapshot-mvcc.md`](adr/0001-snapshot-mvcc.md) and
+[`docs/adr/0002-bitmap-filtering.md`](adr/0002-bitmap-filtering.md) for the
+detailed trade-offs and alternatives considered.
 
 ## 2. Architecture
 
@@ -711,7 +710,7 @@ applied in the current process.
   (bitmap range is used when declared, otherwise residual). Bitmap range
   execution is O(distinct values) unless the range is the sole indexed
   predicate with a limit, where `range_iter` streams lazily.
-- earlier design's observer/trigger/materialized-view mechanism is not implemented in
+- Observer/trigger/materialized-view mechanisms are not implemented in
   v0.1.0; change notification is limited to the monotonic catalog `generation`
   and stats counters (candidate for a snapshot-based change feed).
 - Batch upserts cannot intern new `Tag32` strings; new dictionary entries come

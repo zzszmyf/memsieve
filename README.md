@@ -2,9 +2,9 @@
 
 **Microsecond-level in-memory table engine for multi-attribute filtering, joins and incremental updates.**
 
-`memsieve` is inspired by classic in-memory table engines (in-memory
-tables with multiple indexes, snapshots and change observation), reimagined with
-a modern Rust core and a Go service layer:
+`memsieve` builds on ideas from classic in-memory table engines — typed
+columns, multiple indexes per table, versioned read snapshots and change
+observation — with a modern Rust core and a Go service layer:
 
 - **Rust core** (`crates/memsieve-core`) — typed columnar tables, multiple
   indexes (primary hash, cluster-sorted, roaring bitmap), conjunction filters,
@@ -48,7 +48,6 @@ docs/
   design.md          architecture, data model, query execution, snapshots, limits
   api.md             C ABI, Go binding, JSON wire formats, HTTP endpoints, metrics
   adr/               architecture decision records (0001–0004)
-  notes/earlier design.md   what we borrowed/dropped from classic in-memory table engines
   benchmarks.md      criterion and loadgen results (see issue #20)
 examples/            sample schema, NDJSON data, queries and batch JSON
 scripts/             build-ffi, gen-header, test-ffi-c, loadgen
@@ -273,15 +272,13 @@ make go-test          # go test -race ./... in go/
 - [`docs/api.md`](docs/api.md) — C ABI, Go binding, JSON wire formats, HTTP
   endpoints, config, limits, error envelopes and Prometheus metrics.
 - [`docs/adr/0001-snapshot-mvcc.md`](docs/adr/0001-snapshot-mvcc.md) — ArcSwap
-  snapshots vs locks and earlier design `version_manager`.
+  snapshots vs locks and bounded version-slot arrays.
 - [`docs/adr/0002-bitmap-filtering.md`](docs/adr/0002-bitmap-filtering.md) —
   roaring postings vs COW B+ tree, planner trade-offs, structural sharing.
 - [`docs/adr/0003-rust-core-go-service.md`](docs/adr/0003-rust-core-go-service.md) —
   Rust core + Go service over static C ABI, panic policy, cgo timeouts.
 - [`docs/adr/0004-ffi-json-wire.md`](docs/adr/0004-ffi-json-wire.md) — JSON at
   the FFI boundary, error and ownership model.
-- [`docs/notes/earlier design.md`](docs/notes/earlier design.md) — what was borrowed from
-  classic in-memory table engines and what was deliberately dropped.
 
 ## License
 

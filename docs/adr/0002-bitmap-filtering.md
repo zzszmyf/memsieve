@@ -17,12 +17,11 @@ statuses, bids), returning a bounded page of rows. The hot path must:
 - provide cardinality estimates so the planner can choose the smallest
   driver predicate first.
 
-classic in-memory table engines represented secondary indexes as COW B+ trees:
-`CowHashClusterSet` combines a COW hash map (hash key -> cluster) with
-`COW B+ tree` B+ tree leaves (default fanout 32) storing COW row tuples; iteration
-and range scans walk the tree in key order. That gives ordered range scans and
-group iteration, at the cost of pointer chasing, per-node/leaf copies on
-update, and storing tuples inside index leaves.
+A classic alternative represents secondary indexes as copy-on-write B+ trees:
+a COW hash map (hash key -> cluster) paired with COW B+ tree leaves storing row
+tuples; iteration and range scans walk the tree in key order. That gives
+ordered range scans and group iteration, at the cost of pointer chasing,
+per-node/leaf copies on update, and storing tuples inside index leaves.
 
 ## Decision
 
@@ -129,13 +128,13 @@ update, and storing tuples inside index leaves.
 
 ## Alternatives considered
 
-- **COW B+ tree for filter columns (earlier design `COW B+ tree`)**: supports ordered
-  range/prefix scans and stores rows in sorted leaves. Rejected as the primary
-  filter structure because conjunction filtering needs set intersection, not
-  sorted traversal; bitmap intersection is much faster and simpler, and row
-  values live columnar in the row store rather than duplicated in index
-  leaves. The B+ tree idea survives only conceptually in the cluster index's
-  sorted chunked array (fanout 16 chunks rather than pointer-linked nodes).
+- **COW B+ tree for filter columns**: supports ordered range/prefix scans and
+  stores rows in sorted leaves. Rejected as the primary filter structure
+  because conjunction filtering needs set intersection, not sorted traversal;
+  bitmap intersection is much faster and simpler, and row values live columnar
+  in the row store rather than duplicated in index leaves. The B+ tree idea
+  survives only conceptually in the cluster index's sorted chunked array
+  (fanout 16 chunks rather than pointer-linked nodes).
 - **Keeping the sorted `(value, RowId)` range array alongside postings**:
   fast binary-search bounds, but duplicated storage (~12 MiB of the ~20.2 MiB
   footprint) and maintenance work on every update; removed in #15 after
@@ -144,9 +143,8 @@ update, and storing tuples inside index leaves.
   updates O(n) per column; pure roaring postings without COW deltas would
   clone entire posting bitmaps on every shared-snapshot update. The chosen
   hybrid (roaring + COW base/delta) balances both.
-- **Compile-time index selection (earlier design)**: rejected in favor of the runtime
-  planner using exact statistics; see also ADR 0001 and
-  [`docs/notes/earlier design.md`](../notes/earlier design.md).
+- **Compile-time index selection**: rejected in favor of the runtime planner
+  using exact statistics; see also ADR 0001 and ADR 0003.
 - **Larger column chunks (e.g. 8192)**: fewer chunk pointers but more bytes
   copied per sparse update; 64 rows measured well under the 5% allocation
   target. Small enough chunks (e.g. 8) would magnify pointer-vector overhead.
