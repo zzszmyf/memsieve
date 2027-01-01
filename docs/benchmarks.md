@@ -525,3 +525,52 @@ so the same CPU reductions should cut the 20M preload substantially (the
 bounded-memory block pipeline scales linearly; not re-run on tencent-us here).
 At 5M rows the new loader loaded 5,000,000 rows to 798.6 MB logical memory
 (RSS 1.03 GB) and `Engine::stats()` took 11–18 ms.
+
+### #24 Core: cheap `Engine::stats` memory accounting
+
+Previously `Engine::stats()` called `Catalog::memory_usage()` and
+`unique_memory_usage()` separately; `PrimaryIndex::memory_usage` iterated every
+key (O(N) entries), `ColumnData`/`ClusterShard` iterated every leaf chunk, and
+`Engine::stats` walked the table twice. At 1M rows `table.memory_usage()`
+took ~21 ms (primary index ~22 ms of it due to per-key heap-size scanning) and
+`unique_memory_usage()` another ~21 ms; at 20M rows this grows to ~1 s and the
+Go per-batch gauge callback paid it on every apply.
+
+Changes (all in `crates/memsieve-core`):
+
+- `PrimaryIndex`: each shard is now a `ShardMap` with a cached
+  `heap_key_bytes`; `memory_usage`/`unique_memory_usage` are O(shards) with no
+  per-entry key iteration. Unique accounting also respects the copy-on-write
+  outer shard-vector `Arc` (a freshly cloned index shares all shard maps, so
+  none of their bytes are reported unique until a shard is copied on write).
+- `ColumnData`/`ClusterShard`: cache logical heap bytes, updated incrementally
+  on push/set/reserve/split/remove/clear/deep_clone; `memory_usage()` is O(1)
+  per column/shard instead of O(chunks).
+- Added paired `memory_usage_pair()` traversals on `BitmapIndex` (postings
+  visited once, `serialized_size` computed once), `ColumnData`, `RowStore`,
+  `ClusterIndex`, `Table` and `Catalog`, so `Engine::stats()` collects logical
+  and unique bytes in a single pass through chunks/shards, including one pass
+  over `ClusterShard` chunks when a shard is uniquely owned.
+- Numbers remain consistent with the previous formulas (except the
+  `PrimaryIndex` shared-outer-`Arc` fix above); existing memory/structural
+  sharing tests pass and new tests cover cached-vs-recomputed chunk/shard
+  memory, heap-key accounting, and stats after batches/deletes and while an old
+  snapshot is pinned.
+
+Measured on the same machine (release, 1M / 5M rows):
+
+| measurement | before | after |
+|---|---:|---:|
+| 1M `table.memory_usage()` | ~21.4 ms | ~2–4 ms |
+| 1M `table.unique_memory_usage()` | ~21.3 ms | ~1.0–1.7 ms |
+| 1M `Engine::stats()` (full catalog pair) | ~43 ms | **0.85–2.0 ms** |
+| 5M `Engine::stats()` (full catalog pair) | ~210 ms (extrapolated) | **11–18 ms** |
+| 5M `table.memory_usage()` / `unique` | — | ~52 ms first call / ~14 ms |
+| 20M `Engine::stats()` | ~1 s (tencent-us) | ~40–60 ms extrapolated from 5M |
+
+The remaining cost is the O(chunks/shards) strong-count pass needed for exact
+unique/shared attribution (per-leaf Arc checks for ~7 columns, cluster chunks
+and primary/cluster shard vectors); this is bounded by #chunks/#shards rather
+than #rows×#entries and keeps `Engine::stats()` in the tens-of-milliseconds
+range at 20M rows. The Go side (#24) additionally avoids calling stats on the
+batch hot path.

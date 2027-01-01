@@ -142,7 +142,58 @@ pub struct PrimaryIndex {
     len: usize,
 }
 
-type ShardMap = HashMap<EncodedKey, RowId>;
+/// One primary-index shard: a hash map plus cached heap bytes of keys that
+/// spilled out of the inline representation, so memory accounting is O(1)
+/// per shard instead of iterating every entry.
+#[derive(Debug, Clone)]
+struct ShardMap {
+    map: HashMap<EncodedKey, RowId>,
+    heap_key_bytes: usize,
+}
+
+impl ShardMap {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            heap_key_bytes: 0,
+        }
+    }
+
+    fn insert(&mut self, key: EncodedKey, row: RowId) -> Option<RowId> {
+        let heap_len = if key.is_inline() { 0 } else { key.len() };
+        let prev = self.map.insert(key, row);
+        if prev.is_none() {
+            self.heap_key_bytes += heap_len;
+        }
+        prev
+    }
+
+    /// Inserts only if absent, hashing the key once.
+    fn insert_if_absent(&mut self, key: EncodedKey, row: RowId) -> bool {
+        let heap_len = if key.is_inline() { 0 } else { key.len() };
+        match self.map.entry(key) {
+            hashbrown::hash_map::Entry::Occupied(_) => false,
+            hashbrown::hash_map::Entry::Vacant(slot) => {
+                slot.insert(row);
+                self.heap_key_bytes += heap_len;
+                true
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &[u8]) -> Option<RowId> {
+        let removed = self.map.remove(key);
+        if removed.is_some() && key.len() > INLINE_CAP {
+            self.heap_key_bytes -= key.len();
+        }
+        removed
+    }
+
+    fn memory_usage(&self) -> usize {
+        let entry = std::mem::size_of::<EncodedKey>() + std::mem::size_of::<RowId>();
+        self.map.capacity() * (entry + 1) + self.heap_key_bytes
+    }
+}
 
 /// Target number of entries per shard before rehashing.
 pub const PRIMARY_ENTRIES_PER_SHARD: usize = 32;
@@ -196,7 +247,7 @@ impl PrimaryIndex {
 
     fn ensure_shard_map(&mut self, idx: usize) -> &mut ShardMap {
         let shards = Arc::make_mut(&mut self.shards);
-        let slot = shards[idx].get_or_insert_with(|| Arc::new(HashMap::new()));
+        let slot = shards[idx].get_or_insert_with(|| Arc::new(ShardMap::new()));
         Arc::make_mut(slot)
     }
 
@@ -214,11 +265,10 @@ impl PrimaryIndex {
         let mask = new_len - 1;
         let mut new_shards: Vec<Option<Arc<ShardMap>>> = vec![None; new_len];
         for shard in old.iter().flatten() {
-            let map = (**shard).clone();
-            for (key, row) in map {
+            for (key, row) in &shard.map {
                 let idx = (mix_hash(key.as_slice()) as usize) & mask;
-                let slot = new_shards[idx].get_or_insert_with(|| Arc::new(HashMap::new()));
-                Arc::make_mut(slot).insert(key, row);
+                let slot = new_shards[idx].get_or_insert_with(|| Arc::new(ShardMap::new()));
+                Arc::make_mut(slot).insert(key.clone(), *row);
             }
         }
         self.shards = Arc::new(new_shards);
@@ -291,11 +341,12 @@ impl PrimaryIndex {
         let bytes = &buf[..self.width];
         self.maybe_grow();
         let idx = self.shard_index(bytes);
-        let map = self.ensure_shard_map(idx);
-        if map.contains_key(bytes) {
+        if !self
+            .ensure_shard_map(idx)
+            .insert_if_absent(EncodedKey::from_slice(bytes), row_id)
+        {
             return Ok(false);
         }
-        map.insert(EncodedKey::from_slice(bytes), row_id);
         self.len += 1;
         Ok(true)
     }
@@ -306,7 +357,7 @@ impl PrimaryIndex {
         let idx = self.shard_index(encoded.as_slice());
         if self.shards[idx]
             .as_ref()
-            .is_some_and(|m| m.contains_key(encoded.as_slice()))
+            .is_some_and(|m| m.map.contains_key(encoded.as_slice()))
         {
             return Err(IndexError::DuplicateKey);
         }
@@ -323,7 +374,7 @@ impl PrimaryIndex {
         let idx = self.shard_index(encoded.as_slice());
         let existed = self.shards[idx]
             .as_ref()
-            .is_some_and(|m| m.contains_key(encoded.as_slice()));
+            .is_some_and(|m| m.map.contains_key(encoded.as_slice()));
         if !existed {
             self.maybe_grow();
         }
@@ -342,13 +393,13 @@ impl PrimaryIndex {
         let Some(shard) = self.shards[idx].as_ref() else {
             return Ok(None);
         };
-        if !shard.contains_key(encoded.as_slice()) {
+        if !shard.map.contains_key(encoded.as_slice()) {
             return Ok(None);
         }
         let (removed, empty) = {
             let map = self.ensure_shard_map(idx);
             let removed = map.remove(encoded.as_slice());
-            (removed, map.is_empty())
+            (removed, map.map.is_empty())
         };
         if empty {
             Arc::make_mut(&mut self.shards)[idx] = None;
@@ -401,7 +452,7 @@ impl PrimaryIndex {
         let idx = self.shard_index(bytes);
         self.shards[idx]
             .as_ref()
-            .and_then(|m| m.get(bytes).copied())
+            .and_then(|m| m.map.get(bytes).copied())
     }
 
     /// True when the key is present.
@@ -463,9 +514,9 @@ impl PrimaryIndex {
         }
         let mut total = 0usize;
         for shard in self.shards.iter() {
-            let Some(map) = shard else { continue };
-            total += map.len();
-            for (key, &row) in map.iter() {
+            let Some(shard) = shard else { continue };
+            total += shard.map.len();
+            for (key, &row) in shard.map.iter() {
                 if !store.is_alive(row) {
                     return Err(format!("index entry points at dead row {row}"));
                 }
@@ -515,37 +566,33 @@ impl PrimaryIndex {
         Ok(())
     }
 
-    fn map_memory(map: &ShardMap) -> usize {
-        let entry = std::mem::size_of::<EncodedKey>() + std::mem::size_of::<RowId>();
-        let heap_keys: usize = map.keys().filter(|k| !k.is_inline()).map(|k| k.len()).sum();
-        map.capacity() * (entry + 1) + heap_keys
+    /// Logical and unique heap usage computed in one pass over shards.
+    pub(crate) fn memory_usage_pair(&self) -> (usize, usize) {
+        let meta = self.shards.capacity() * std::mem::size_of::<Option<Arc<ShardMap>>>()
+            + std::mem::size_of::<Self>();
+        // The shard vector itself is copy-on-write; when it is shared with a
+        // cloned index none of the inner shard maps are exclusively owned.
+        let outer_unique = Arc::strong_count(&self.shards) == 1;
+        let mut logical = meta;
+        let mut unique = meta;
+        for shard in self.shards.iter().flatten() {
+            let memory = shard.memory_usage();
+            logical += memory;
+            if outer_unique && Arc::strong_count(shard) == 1 {
+                unique += memory;
+            }
+        }
+        (logical, unique)
     }
 
     /// Approximate heap usage in bytes (sharing counted in full).
     pub fn memory_usage(&self) -> usize {
-        let shards: usize = self
-            .shards
-            .iter()
-            .filter_map(|s| s.as_ref())
-            .map(|s| Self::map_memory(s))
-            .sum();
-        shards
-            + self.shards.capacity() * std::mem::size_of::<Option<Arc<ShardMap>>>()
-            + std::mem::size_of::<Self>()
+        self.memory_usage_pair().0
     }
 
     /// Heap bytes exclusively owned by this index instance.
     pub fn unique_memory_usage(&self) -> usize {
-        let shards: usize = self
-            .shards
-            .iter()
-            .filter_map(|s| s.as_ref())
-            .filter(|s| Arc::strong_count(s) == 1)
-            .map(|s| Self::map_memory(s))
-            .sum();
-        shards
-            + self.shards.capacity() * std::mem::size_of::<Option<Arc<ShardMap>>>()
-            + std::mem::size_of::<Self>()
+        self.memory_usage_pair().1
     }
 
     /// Deep copy that unshares every shard map.
@@ -781,5 +828,41 @@ mod tests {
             inc.check_invariants(&store, schema.primary_key_columns()).map_err(proptest::test_runner::TestCaseError::fail)?;
             fresh.check_invariants(&store, schema.primary_key_columns()).map_err(proptest::test_runner::TestCaseError::fail)?;
         }
+    }
+    #[test]
+    fn shard_memory_tracks_heap_keys_and_sharing() {
+        let mut idx = PrimaryIndex::new(vec![
+            ColumnType::U64,
+            ColumnType::U64,
+            ColumnType::U64,
+            ColumnType::U64,
+            ColumnType::U64,
+        ]);
+        let keys: Vec<[Value; 5]> = (0..200u64)
+            .map(|i| {
+                [
+                    Value::U64(i),
+                    Value::U64(i + 1),
+                    Value::U64(i + 2),
+                    Value::U64(i + 3),
+                    Value::U64(i + 4),
+                ]
+            })
+            .collect();
+        for (i, k) in keys.iter().enumerate() {
+            idx.insert(k, i as RowId).unwrap();
+        }
+        let full = idx.memory_usage();
+        assert!(full > 0);
+        let clone = idx.clone();
+        assert_eq!(clone.memory_usage(), full);
+        assert!(clone.unique_memory_usage() < full);
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(idx.erase(k).unwrap(), Some(i as RowId));
+        }
+        assert!(idx.memory_usage() < full);
+        let empty_after = idx.memory_usage();
+        idx.deep_clone();
+        assert!(empty_after >= std::mem::size_of::<PrimaryIndex>());
     }
 }

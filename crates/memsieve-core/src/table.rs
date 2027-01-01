@@ -543,40 +543,40 @@ impl Table {
         self.store.get_value_checked(row, col)
     }
 
+    /// Logical and unique heap usage computed in one pass over the store and
+    /// indexes.
+    pub(crate) fn memory_usage_pair(&self) -> (usize, usize) {
+        let meta = std::mem::size_of::<Self>();
+        let (mut logical, mut unique) = (meta, meta);
+        let (l, u) = self.store.memory_usage_pair();
+        logical += l;
+        unique += u;
+        let (l, u) = self.primary.memory_usage_pair();
+        logical += l;
+        unique += u;
+        for cluster in &self.clusters {
+            let (l, u) = cluster.memory_usage_pair();
+            logical += l;
+            unique += u;
+        }
+        for bitmap in &self.bitmaps {
+            let (l, u) = bitmap.memory_usage_pair();
+            logical += l;
+            unique += u;
+        }
+        (logical, unique)
+    }
+
     /// Approximate logical heap usage in bytes (all storage, indexes and
     /// bitmaps; chunks shared with other snapshots are counted in full).
     pub fn memory_usage(&self) -> usize {
-        self.store.memory_usage()
-            + self.primary.memory_usage()
-            + self
-                .clusters
-                .iter()
-                .map(ClusterIndex::memory_usage)
-                .sum::<usize>()
-            + self
-                .bitmaps
-                .iter()
-                .map(BitmapIndex::memory_usage)
-                .sum::<usize>()
-            + std::mem::size_of::<Self>()
+        self.memory_usage_pair().0
     }
 
     /// Heap bytes exclusively owned by this table, excluding storage and
     /// index chunks shared copy-on-write with other snapshots.
     pub fn unique_memory_usage(&self) -> usize {
-        self.store.unique_memory_usage()
-            + self.primary.unique_memory_usage()
-            + self
-                .clusters
-                .iter()
-                .map(ClusterIndex::unique_memory_usage)
-                .sum::<usize>()
-            + self
-                .bitmaps
-                .iter()
-                .map(BitmapIndex::unique_memory_usage)
-                .sum::<usize>()
-            + std::mem::size_of::<Self>()
+        self.memory_usage_pair().1
     }
 
     /// Deep copy that unshares every chunk and index shard so mutating the

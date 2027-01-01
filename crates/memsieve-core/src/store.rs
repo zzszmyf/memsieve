@@ -402,25 +402,30 @@ impl RowStore {
         self.alive.iter().collect()
     }
 
+    /// Logical and unique heap usage computed in one pass over columns.
+    pub(crate) fn memory_usage_pair(&self) -> (usize, usize) {
+        let meta =
+            self.free.capacity() * std::mem::size_of::<RowId>() + std::mem::size_of::<Self>();
+        let (mut logical, mut unique) = (meta, meta);
+        for col in &self.columns {
+            let (l, u) = col.memory_usage_pair();
+            logical += l;
+            unique += u;
+        }
+        logical += self.alive.memory_usage();
+        unique += self.alive.unique_memory_usage();
+        (logical, unique)
+    }
+
     /// Approximate heap memory held by the store in bytes.
     pub fn memory_usage(&self) -> usize {
-        let cols: usize = self.columns.iter().map(ColumnData::memory_usage).sum();
-        cols + self.alive.memory_usage()
-            + self.free.capacity() * std::mem::size_of::<RowId>()
-            + std::mem::size_of::<Self>()
+        self.memory_usage_pair().0
     }
 
     /// Heap bytes exclusively owned by this store (unshared column chunks and
     /// bitset words plus private metadata).
     pub fn unique_memory_usage(&self) -> usize {
-        let cols: usize = self
-            .columns
-            .iter()
-            .map(ColumnData::unique_memory_usage)
-            .sum();
-        cols + self.alive.unique_memory_usage()
-            + self.free.capacity() * std::mem::size_of::<RowId>()
-            + std::mem::size_of::<Self>()
+        self.memory_usage_pair().1
     }
 
     /// Deep copy that unshares every column chunk and the liveness bitset.

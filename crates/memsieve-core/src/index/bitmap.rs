@@ -196,35 +196,28 @@ impl Posting {
         }
     }
 
-    fn logical_memory_usage(&self) -> usize {
-        match self {
-            Posting::Base(base) => base.serialized_size() + 16,
-            Posting::Delta(delta) => {
-                delta.base.serialized_size()
-                    + 16
-                    + delta.added.serialized_size()
-                    + delta.removed.serialized_size()
-                    + 32
-            }
-        }
-    }
-
-    fn unique_memory_usage(&self) -> usize {
+    fn memory_pair(&self) -> (usize, usize) {
         match self {
             Posting::Base(base) => {
-                if Arc::strong_count(base) == 1 {
-                    base.serialized_size() + 16
-                } else {
-                    0
-                }
-            }
-            Posting::Delta(delta) => {
-                let base = if Arc::strong_count(&delta.base) == 1 {
-                    delta.base.serialized_size() + 16
+                let bytes = base.serialized_size() + 16;
+                let unique = if Arc::strong_count(base) == 1 {
+                    bytes
                 } else {
                     0
                 };
-                base + delta.added.serialized_size() + delta.removed.serialized_size() + 32
+                (bytes, unique)
+            }
+            Posting::Delta(delta) => {
+                let base_bytes = delta.base.serialized_size() + 16;
+                let added = delta.added.serialized_size();
+                let removed = delta.removed.serialized_size();
+                let logical = base_bytes + added + removed + 32;
+                let base_unique = if Arc::strong_count(&delta.base) == 1 {
+                    base_bytes
+                } else {
+                    0
+                };
+                (logical, base_unique + added + removed + 32)
             }
         }
     }
@@ -584,19 +577,28 @@ impl BitmapIndex {
         Ok(())
     }
 
+    /// Logical and unique heap usage computed in one pass over postings.
+    pub(crate) fn memory_usage_pair(&self) -> (usize, usize) {
+        let entry = std::mem::size_of::<Value>() + std::mem::size_of::<Posting>() + 8;
+        let meta = self.maps.capacity() * entry;
+        let (mut logical, mut unique) = (meta, meta);
+        for posting in self.maps.values() {
+            let (l, u) = posting.memory_pair();
+            logical += l;
+            unique += u;
+        }
+        (logical, unique)
+    }
+
     /// Approximate heap usage in bytes.
     pub fn memory_usage(&self) -> usize {
-        let entry = std::mem::size_of::<Value>() + std::mem::size_of::<Posting>() + 8;
-        let postings: usize = self.maps.values().map(Posting::logical_memory_usage).sum();
-        self.maps.capacity() * entry + postings
+        self.memory_usage_pair().0
     }
 
     /// Heap bytes exclusively owned by this index (unshared posting bases,
     /// private deltas and sorted chunks plus metadata).
     pub fn unique_memory_usage(&self) -> usize {
-        let entry = std::mem::size_of::<Value>() + std::mem::size_of::<Posting>() + 8;
-        let postings: usize = self.maps.values().map(Posting::unique_memory_usage).sum();
-        self.maps.capacity() * entry + postings
+        self.memory_usage_pair().1
     }
 
     /// Deep copy that unshares posting lists and sorted chunks.

@@ -269,7 +269,21 @@ Snapshot cloning and `Engine::apply_batch` are copy-on-write:
   owned by this snapshot (unshared `Arc` chunks/shards/posting bases plus
   private metadata); `shared_memory_usage = memory_usage -
   unique_memory_usage`. `EngineStats` exposes all three; after the last stale
-  reader drops they converge (`shared == 0`).
+  reader drops they converge (`shared == 0`). Accounting is cached/aggregated
+  so it scales with the number of shards/chunks rather than rows×entries:
+  `PrimaryIndex` shards cache heap-key bytes (and unique accounting respects
+  the copy-on-write outer shard-vector `Arc`), `ColumnData`/`ClusterShard`
+  cache logical chunk bytes, and `Engine::stats()` uses paired
+  `memory_usage_pair()` traversals to collect logical and unique bytes in one
+  pass (`BitmapIndex` postings are visited once). At 1M rows `Engine::stats()`
+  takes ~1 ms; at 5M rows ~11–18 ms.
+- **NDJSON preload**: `load_ndjson_file` parses bounded (1 MiB) line-aligned
+  blocks in parallel (`std::thread::scope`) into flat tag-arena batches and
+  applies rows sequentially in input order, producing identical results and
+  line-numbered errors to the streaming `load_ndjson` reader.
+  `Table::reserve_rows(additional)` pre-sizes primary/cluster shard tables;
+  single-column primary keys use a zero-allocation insert fast path.
+  `Engine::load_ndjson_file` keeps its all-or-nothing clone semantics.
 - **Measurements** (debug build, `tests/alloc_sharing.rs`, global allocator):
   1M-row `items` table (`memory_usage` 163,460,130 B / 155 MiB), updating
   1,000 random rows allocated 5,612,861 B / 5,481 KiB in 33,409 allocations

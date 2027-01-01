@@ -182,16 +182,19 @@ pub struct ColumnData {
     ty: ColumnType,
     chunks: Vec<Arc<Chunk>>,
     len: usize,
+    /// Cached logical heap bytes of chunks plus the chunk-pointer vector.
+    memory_bytes: usize,
 }
 
 impl Clone for ColumnData {
     fn clone(&self) -> Self {
-        let mut chunks = Vec::with_capacity(self.chunks.len() + 4);
+        let mut chunks = Vec::with_capacity(self.chunks.capacity());
         chunks.extend(self.chunks.iter().cloned());
         Self {
             ty: self.ty,
             chunks,
             len: self.len,
+            memory_bytes: self.memory_bytes,
         }
     }
 }
@@ -203,6 +206,7 @@ impl ColumnData {
             ty,
             chunks: Vec::new(),
             len: 0,
+            memory_bytes: 0,
         }
     }
 
@@ -253,16 +257,22 @@ impl ColumnData {
             let cap = additional.max(LEAF_CHUNK_SIZE);
             self.chunks
                 .push(Arc::new(Chunk::with_capacity(self.ty, cap)));
+            self.memory_bytes = self.chunks[0].memory_usage()
+                + self.chunks.capacity() * std::mem::size_of::<Arc<Chunk>>();
             return;
         }
         let last = self.chunks.len() - 1;
+        let before = self.chunks[last].memory_usage();
         Arc::make_mut(&mut self.chunks[last]).reserve(additional);
+        let after = self.chunks[last].memory_usage();
+        self.memory_bytes = self.memory_bytes - before + after;
     }
 
     /// Removes all rows, keeping type.
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.len = 0;
+        self.memory_bytes = self.chunks.capacity() * std::mem::size_of::<Arc<Chunk>>();
     }
 
     /// Appends one value, checking its type.
@@ -281,10 +291,18 @@ impl ColumnData {
         if need_new_chunk {
             let mut chunk = Chunk::new(self.ty);
             chunk.push(value)?;
+            let chunk_mem = chunk.memory_usage();
+            let before_vec_cap = self.chunks.capacity();
             self.chunks.push(Arc::new(chunk));
+            let after_vec_cap = self.chunks.capacity();
+            self.memory_bytes +=
+                chunk_mem + (after_vec_cap - before_vec_cap) * std::mem::size_of::<Arc<Chunk>>();
         } else {
             let last = self.chunks.len() - 1;
+            let before = self.chunks[last].memory_usage();
             Arc::make_mut(&mut self.chunks[last]).push(value)?;
+            let after = self.chunks[last].memory_usage();
+            self.memory_bytes = self.memory_bytes - before + after;
         }
         self.len += 1;
         Ok(())
@@ -308,7 +326,11 @@ impl ColumnData {
             .chunks
             .get_mut(ci)
             .ok_or(StoreError::RowOutOfRange(row as u32))?;
-        Arc::make_mut(chunk).set(offset, value)
+        let before = chunk.memory_usage();
+        Arc::make_mut(chunk).set(offset, value)?;
+        let after = chunk.memory_usage();
+        self.memory_bytes = self.memory_bytes - before + after;
+        Ok(())
     }
 
     /// Returns the value at `row`, if in range.
@@ -327,35 +349,45 @@ impl ColumnData {
             .map_or(ValueRef::Null, |c| c.get_ref(offset))
     }
 
-    /// Logical heap memory attributed to this column (all chunks plus the
-    /// chunk-pointer vector), counting shared chunks in full.
-    pub fn memory_usage(&self) -> usize {
-        let chunks: usize = self.chunks.iter().map(|c| c.memory_usage()).sum();
-        chunks + self.chunks.capacity() * std::mem::size_of::<Arc<Chunk>>()
-    }
-
-    /// Heap bytes exclusively owned by this column instance: unshared chunks
-    /// plus its private chunk-pointer vector.
-    pub fn unique_memory_usage(&self) -> usize {
-        let chunks: usize = self
+    /// Logical and unique heap memory attributed to this column, sharing one
+    /// pass over the leaf chunks.
+    pub(crate) fn memory_usage_pair(&self) -> (usize, usize) {
+        let unique_chunks: usize = self
             .chunks
             .iter()
             .filter(|c| Arc::strong_count(c) == 1)
             .map(|c| c.memory_usage())
             .sum();
-        chunks + self.chunks.capacity() * std::mem::size_of::<Arc<Chunk>>()
+        let vec_bytes = self.chunks.capacity() * std::mem::size_of::<Arc<Chunk>>();
+        (self.memory_bytes, unique_chunks + vec_bytes)
+    }
+
+    /// Logical heap memory attributed to this column (all chunks plus the
+    /// chunk-pointer vector), counting shared chunks in full.
+    pub fn memory_usage(&self) -> usize {
+        self.memory_bytes
+    }
+
+    /// Heap bytes exclusively owned by this column instance: unshared chunks
+    /// plus its private chunk-pointer vector.
+    pub fn unique_memory_usage(&self) -> usize {
+        self.memory_usage_pair().1
     }
 
     /// Forces every leaf chunk to be uniquely owned (copy-on-write barrier).
     pub fn deep_clone(&self) -> Self {
+        let chunks: Vec<Arc<Chunk>> = self
+            .chunks
+            .iter()
+            .map(|c| Arc::new((**c).clone()))
+            .collect();
+        let memory_bytes = chunks.iter().map(|c| c.memory_usage()).sum::<usize>()
+            + chunks.capacity() * std::mem::size_of::<Arc<Chunk>>();
         Self {
             ty: self.ty,
-            chunks: self
-                .chunks
-                .iter()
-                .map(|c| Arc::new((**c).clone()))
-                .collect(),
+            chunks,
             len: self.len,
+            memory_bytes,
         }
     }
 }
@@ -473,6 +505,33 @@ mod tests {
             c.get(LEAF_CHUNK_SIZE * 2),
             Some(Value::U64((LEAF_CHUNK_SIZE * 2) as u64))
         );
+    }
+
+    #[test]
+    fn cached_memory_usage_matches_chunk_recompute() {
+        fn recompute(c: &ColumnData) -> usize {
+            c.chunks.iter().map(|ch| ch.memory_usage()).sum::<usize>()
+                + c.chunks.capacity() * std::mem::size_of::<Arc<Chunk>>()
+        }
+        let mut c = ColumnData::new(ColumnType::U64);
+        assert_eq!(c.memory_usage(), recompute(&c));
+        c.reserve(100);
+        assert_eq!(c.memory_usage(), recompute(&c));
+        for i in 0..(LEAF_CHUNK_SIZE as u64 * 4 + 7) {
+            c.push(Value::U64(i)).unwrap();
+            assert_eq!(c.memory_usage(), recompute(&c));
+        }
+        let mut d = c.clone();
+        assert_eq!(d.memory_usage(), recompute(&d));
+        d.set(LEAF_CHUNK_SIZE + 3, Value::U64(99)).unwrap();
+        assert_eq!(d.memory_usage(), recompute(&d));
+        assert_eq!(c.memory_usage(), recompute(&c));
+        d.reserve(50);
+        assert_eq!(d.memory_usage(), recompute(&d));
+        let deep = d.deep_clone();
+        assert_eq!(deep.memory_usage(), recompute(&deep));
+        d.clear();
+        assert_eq!(d.memory_usage(), recompute(&d));
     }
 
     #[test]

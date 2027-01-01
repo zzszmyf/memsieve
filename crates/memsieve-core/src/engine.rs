@@ -154,22 +154,26 @@ impl Catalog {
         &self.dictionary
     }
 
+    /// Logical and unique heap footprint computed in one pass over tables.
+    pub(crate) fn memory_usage_pair(&self) -> (usize, usize) {
+        let meta = std::mem::size_of::<Self>();
+        let (mut logical, mut unique) = (meta, meta);
+        for t in self.tables.values() {
+            let (l, u) = t.table().memory_usage_pair();
+            logical += l;
+            unique += u;
+        }
+        (logical, unique)
+    }
+
     /// Logical heap footprint of all tables plus catalog metadata.
     pub fn memory_usage(&self) -> usize {
-        self.tables
-            .values()
-            .map(|t| t.memory_usage())
-            .sum::<usize>()
-            + std::mem::size_of::<Self>()
+        self.memory_usage_pair().0
     }
 
     /// Heap bytes exclusively owned by this catalog's tables.
     pub fn unique_memory_usage(&self) -> usize {
-        self.tables
-            .values()
-            .map(|t| t.unique_memory_usage())
-            .sum::<usize>()
-            + std::mem::size_of::<Self>()
+        self.memory_usage_pair().1
     }
 
     /// Executes a typed query against this pinned snapshot.
@@ -471,8 +475,7 @@ impl Engine {
     pub fn stats(&self) -> EngineStats {
         let snapshot = self.snapshot();
         let live_snapshots = self.live_snapshots();
-        let memory_usage = snapshot.memory_usage();
-        let unique_memory_usage = snapshot.unique_memory_usage();
+        let (memory_usage, unique_memory_usage) = snapshot.memory_usage_pair();
         EngineStats {
             generation: snapshot.generation(),
             tables: snapshot.len(),
@@ -519,6 +522,86 @@ mod tests {
     fn snapshot_alias_is_catalog() {
         let s: Snapshot = Catalog::new();
         assert_eq!(s.generation(), 0);
+    }
+
+    #[test]
+    fn stats_reflect_batches_and_snapshot_sharing() {
+        use crate::batch::WriteBatch;
+        use crate::gen::items_schema;
+        use crate::value::Value;
+
+        fn row(id: u64) -> Vec<Value> {
+            vec![
+                Value::U64(id),
+                Value::U32((id % 10) as u32),
+                Value::U32((id % 4) as u32),
+                Value::U32((id % 100) as u32),
+                Value::U64(id * 17),
+                Value::Tag32((id % 64) as u32),
+                Value::F64(id as f64 / 10.0),
+            ]
+        }
+        let engine = Engine::new();
+        engine.create_table(items_schema()).unwrap();
+        let empty = engine.stats();
+        assert_eq!(empty.table_live_rows["items"], 0);
+        assert!(empty.memory_usage > 0);
+        assert_eq!(empty.shared_memory_usage, 0);
+        assert_eq!(empty.unique_memory_usage, empty.memory_usage);
+
+        let mut batch = WriteBatch::new();
+        for id in 0..100u64 {
+            batch.push_upsert(row(id));
+        }
+        engine.apply_batch("items", batch).unwrap();
+        let st = engine.stats();
+        assert_eq!(st.generation, 2);
+        assert_eq!(st.applied_batches, 1);
+        assert_eq!(st.table_live_rows["items"], 100);
+        assert!(st.memory_usage > empty.memory_usage);
+        assert_eq!(st.shared_memory_usage, 0);
+        assert_eq!(st.unique_memory_usage, st.memory_usage);
+
+        // Pin the current snapshot while applying a mixed upsert/delete batch.
+        let pinned = engine.snapshot();
+        let mut batch = WriteBatch::new();
+        for id in 90..93u64 {
+            batch.push_upsert(row(id));
+        }
+        for id in 0..2u64 {
+            batch.push_delete(vec![Value::U64(id)]);
+        }
+        let applied = engine.apply_batch("items", batch).unwrap();
+        assert_eq!(applied.inserted, 0);
+        assert_eq!(applied.updated, 3);
+        assert_eq!(applied.deleted, 2);
+        let shared = engine.stats();
+        assert_eq!(shared.table_live_rows["items"], 98);
+        assert_eq!(shared.live_snapshots, 2);
+        assert_eq!(shared.stale_snapshots, 1);
+        assert!(shared.shared_memory_usage > 0);
+        assert!(shared.unique_memory_usage < shared.memory_usage);
+        assert_eq!(
+            shared.unique_memory_usage + shared.shared_memory_usage,
+            shared.memory_usage
+        );
+        // Pinned snapshot still sees the previous row count.
+        assert_eq!(pinned.table("items").unwrap().live_count(), 100);
+        drop(pinned);
+        engine.gc();
+        let after = engine.stats();
+        assert_eq!(after.live_snapshots, 1);
+        assert_eq!(after.shared_memory_usage, 0);
+        assert_eq!(after.unique_memory_usage, after.memory_usage);
+        // Deleting everything leaves a valid, small table.
+        let mut del = WriteBatch::new();
+        for id in 0..100u64 {
+            del.push_delete(vec![Value::U64(id)]);
+        }
+        engine.apply_batch("items", del).unwrap();
+        let final_stats = engine.stats();
+        assert_eq!(final_stats.table_live_rows["items"], 0);
+        assert!(final_stats.memory_usage > 0);
     }
 
     #[test]

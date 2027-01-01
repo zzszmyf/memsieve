@@ -150,16 +150,21 @@ struct ClusterShard {
     chunks: Vec<Arc<ClusterChunk>>,
     len: usize,
     key_width: usize,
+    /// Cached logical heap bytes of this shard's chunks and chunk vector.
+    memory_bytes: usize,
 }
 
 impl Clone for ClusterShard {
     fn clone(&self) -> Self {
         let mut chunks = Vec::with_capacity(self.chunks.len() + 4);
         chunks.extend(self.chunks.iter().cloned());
+        let memory_bytes = chunks.iter().map(|c| c.memory_usage()).sum::<usize>()
+            + chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>();
         ClusterShard {
             chunks,
             len: self.len,
             key_width: self.key_width,
+            memory_bytes,
         }
     }
 }
@@ -170,7 +175,13 @@ impl ClusterShard {
             chunks: Vec::new(),
             len: 0,
             key_width,
+            memory_bytes: 0,
         }
+    }
+
+    fn refresh_memory(&mut self) {
+        self.memory_bytes = self.chunks.iter().map(|c| c.memory_usage()).sum::<usize>()
+            + self.chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>();
     }
 
     fn len(&self) -> usize {
@@ -178,18 +189,18 @@ impl ClusterShard {
     }
 
     fn memory_usage(&self) -> usize {
-        let data: usize = self.chunks.iter().map(|c| c.memory_usage()).sum();
-        data + self.chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>()
+        self.memory_bytes
     }
 
-    fn unique_memory_usage(&self) -> usize {
+    fn memory_pair(&self) -> (usize, usize) {
+        let vec_bytes = self.chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>();
         let data: usize = self
             .chunks
             .iter()
             .filter(|c| Arc::strong_count(c) == 1)
             .map(|c| c.memory_usage())
             .sum();
-        data + self.chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>()
+        (self.memory_bytes, data + vec_bytes)
     }
 
     fn split_if_needed(&mut self, ci: usize) {
@@ -217,6 +228,7 @@ impl ClusterShard {
             chunk.push(key, row);
             self.chunks.push(Arc::new(chunk));
             self.len += 1;
+            self.refresh_memory();
             return true;
         }
         let ci = self.chunks.partition_point(|c| match c.last() {
@@ -244,6 +256,7 @@ impl ClusterShard {
             self.split_if_needed(ci);
         }
         self.len += 1;
+        self.refresh_memory();
         true
     }
 
@@ -274,6 +287,7 @@ impl ClusterShard {
             self.chunks.remove(ci);
         }
         self.len -= 1;
+        self.refresh_memory();
         true
     }
 
@@ -312,14 +326,18 @@ impl ClusterShard {
     }
 
     fn deep_clone(&self) -> Self {
+        let chunks: Vec<Arc<ClusterChunk>> = self
+            .chunks
+            .iter()
+            .map(|c| Arc::new((**c).clone()))
+            .collect();
+        let memory_bytes = chunks.iter().map(|c| c.memory_usage()).sum::<usize>()
+            + chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>();
         Self {
-            chunks: self
-                .chunks
-                .iter()
-                .map(|c| Arc::new((**c).clone()))
-                .collect(),
+            chunks,
             len: self.len,
             key_width: self.key_width,
+            memory_bytes,
         }
     }
 }
@@ -967,18 +985,25 @@ impl ClusterIndex {
             + std::mem::size_of::<Self>()
     }
 
+    /// Logical and unique heap usage computed in one pass over shards.
+    pub(crate) fn memory_usage_pair(&self) -> (usize, usize) {
+        let meta = self.shards.capacity() * std::mem::size_of::<Option<Arc<ClusterShard>>>()
+            + std::mem::size_of::<Self>();
+        let mut logical = meta;
+        let mut unique = meta;
+        for shard in self.shards.iter().flatten() {
+            let (l, u) = shard.memory_pair();
+            logical += l;
+            if Arc::strong_count(shard) == 1 {
+                unique += u;
+            }
+        }
+        (logical, unique)
+    }
+
     /// Heap bytes exclusively owned by this index instance.
     pub fn unique_memory_usage(&self) -> usize {
-        let shards: usize = self
-            .shards
-            .iter()
-            .filter_map(|s| s.as_ref())
-            .filter(|s| Arc::strong_count(s) == 1)
-            .map(|s| s.unique_memory_usage())
-            .sum();
-        shards
-            + self.shards.capacity() * std::mem::size_of::<Option<Arc<ClusterShard>>>()
-            + std::mem::size_of::<Self>()
+        self.memory_usage_pair().1
     }
 
     /// Deep copy that unshares every shard and chunk.
@@ -1358,5 +1383,32 @@ mod tests {
             let remaining: Vec<RowId> = sorted.iter().filter(|e| e.3 % 3 != 0).map(|e| e.3).collect();
             prop_assert_eq!(idx.scan_all().collect::<Vec<_>>(), remaining);
         }
+    }
+    #[test]
+    fn cluster_shard_cached_memory_matches_chunks() {
+        fn recompute(shard: &ClusterShard) -> usize {
+            shard.chunks.iter().map(|c| c.memory_usage()).sum::<usize>()
+                + shard.chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>()
+        }
+        let mut shard = ClusterShard::new(12);
+        assert_eq!(shard.memory_usage(), recompute(&shard));
+        for i in 0..200u32 {
+            let mut key = [0u8; 12];
+            key[0..4].copy_from_slice(&(i % 7).to_be_bytes());
+            key[4..12].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(shard.insert(&key, i));
+            assert_eq!(shard.memory_usage(), recompute(&shard));
+        }
+        for i in (0..200u32).step_by(3) {
+            let mut key = [0u8; 12];
+            key[0..4].copy_from_slice(&(i % 7).to_be_bytes());
+            key[4..12].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(shard.remove(&key, i));
+            assert_eq!(shard.memory_usage(), recompute(&shard));
+        }
+        let cloned = shard.clone();
+        assert_eq!(cloned.memory_usage(), recompute(&cloned));
+        let deep = shard.deep_clone();
+        assert_eq!(deep.memory_usage(), recompute(&deep));
     }
 }
