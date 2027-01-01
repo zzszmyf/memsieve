@@ -136,25 +136,33 @@ This file documents the JSON wire formats and behavioural decisions owned by
 - `neq` and equality/range on non-indexed columns are residual.
 - `WriteBatch`: operations apply in order; duplicate keys are last-wins;
   deleting a missing key is a no-op and not counted. A failing operation leaves
-  the table unchanged (previous operations in the batch stay applied); bitmap
-  sorted arrays are rebuilt once at the end of apply.
-- `RowStore`: dense `RowId`s; deleted slots go on a LIFO free list and are
-  reused by the next insert; v1 snapshots clone the store, so an older snapshot
-  never observes a recycled id. `get_value` returns a copyable `ValueRef`
-  without allocating; `CHUNK_SIZE = 8192` documents the future chunk boundary.
-- `PrimaryIndex`: composite keys encoded as fixed-width sortable bytes; keys up
-  to 32 bytes inline in `EncodedKey`; lookup allocates nothing for keys up to
-  64 bytes.
-- `ClusterIndex`: `BTreeMap<Vec<u8>, BTreeSet<RowId>>`; O(log n) insert/erase,
-  stable `RowId` tie-break, reversed cluster ordering via complemented bytes.
-- `BitmapIndex`: posting lists updated eagerly; sorted `(sort_key, RowId)`
-  array marked dirty and rebuilt in batch; dirty indexes transparently fall
-  back to scanning distinct values for range/stats. Measured footprint for 1M
-  rows / 10k distinct values: ~20.2 MiB (sorted array ~12 MiB, roaring postings
-  ~5 MiB, map ~3 MiB). Run `cargo test -p memsieve-core -- --ignored` to
-  reproduce.
-- Join benchmark placeholder: criterion filter+join benches on 1M rows are
-  tracked in issue #20 and live outside `memsieve-core`.
+  the table unchanged (previous operations in the batch stay applied).
+- `RowStore`: dense `RowId`s; deleted slots are tombstoned in a copy-on-write
+  liveness `Bitset` and pushed on a LIFO free list; the next insert reuses the
+  most recently freed slot. Snapshots share chunks COW, so a recycled id is
+  only visible in newer snapshots. `get_value` returns a copyable `ValueRef`
+  without allocating.
+- Columns are copy-on-write `Vec<Arc<Chunk>>` of `LEAF_CHUNK_SIZE = 64`-row
+  leaves; `CHUNK_SIZE = 8192` remains a coarse structural-sharing helper.
+  `Table::apply_batch_cow` shares untouched chunks/index shards and falls back
+  to `deep_clone` when the batch touches more than 25% of live rows.
+- `PrimaryIndex`: sharded copy-on-write `HashMap<EncodedKey, RowId>`. Composite
+  keys are fixed-width sortable bytes; keys up to 32 bytes inline in
+  `EncodedKey`; lookup allocates nothing for keys up to 64 bytes;
+  `get_single` probes single-column keys with an 8-byte stack buffer.
+- `ClusterIndex`: persistent chunked sorted arrays (shards, `CLUSTER_LEAF = 16`
+  entries, flat byte buffers), stable `RowId` tie-break, reversed cluster
+  ordering via complemented bytes; `seek_group`, `range`, `group_cardinality`,
+  `scan_all`. Planner v0.1.0 only selects it for composite equality on the
+  declared hash columns.
+- `BitmapIndex`: per-value copy-on-write postings (`Arc<RoaringBitmap>` base +
+  lazily materialised added/removed delta, compacted above 4096 entries).
+  Range queries and estimates union the postings of matching distinct values;
+  the former sorted `(sort_key, RowId)` array was removed in #15 (footprint for
+  1M rows / 10k distinct values dropped from ~20.2 MiB to ~4.9 MiB). Run
+  `cargo test -p memsieve-core -- --ignored` to reproduce the footprint number.
+- Benchmarks live in `crates/memsieve-core/benches/core.rs`; measured results
+  are recorded in `docs/benchmarks.md`.
 
 ## Golden fixtures
 

@@ -11,3 +11,6 @@ go/bin/
 
 # FFI / build staging (binaries are not committed; header lives in crates/memsieve-ffi/include)
 /dist/
+
+# built server binary
+go/memsieve-server
