@@ -694,7 +694,7 @@ fn remote_spec_to_pred(s: &RemoteSpec) -> Predicate {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: crate::proptest_cases(), ..ProptestConfig::default() })]
     #[test]
     fn random_join_matches_nested_loop_oracle(
         local_specs in prop::collection::vec(local_spec_strategy(), 0..5),

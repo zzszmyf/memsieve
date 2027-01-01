@@ -7,9 +7,11 @@
 
 pub mod batch;
 pub mod column;
+pub mod fixtures;
 pub mod gen;
 pub mod index;
 pub mod loader;
+pub mod oracle;
 pub mod query;
 pub mod schema;
 pub mod store;
@@ -20,3 +22,14 @@ pub use schema::{ClusterKey, ColumnType, SchemaError, TableSchema, TableSchemaBu
 
 /// Engine version reported by FFI and `/metrics`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Number of proptest cases used by unit tests; overridable via
+/// `MEMSIERVE_PROPTEST_CASES` or `PROPTEST_CASES` (default 128).
+#[cfg(test)]
+pub(crate) fn proptest_cases() -> u32 {
+    std::env::var("MEMSIERVE_PROPTEST_CASES")
+        .or_else(|_| std::env::var("PROPTEST_CASES"))
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128)
+}

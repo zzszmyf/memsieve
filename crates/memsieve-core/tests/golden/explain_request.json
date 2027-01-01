@@ -1,0 +1,18 @@
+{
+  "table": "items",
+  "filters": [
+    {"col": "status", "op": "eq", "value": 2},
+    {"col": "region", "op": "in", "value": [16, 23, 46, 43, 32, 14]},
+    {"col": "bid", "op": "range", "value": [1000, 900000]},
+    {"col": "tag", "op": "neq", "value": "tag-28"}
+  ],
+  "join": {
+    "table": "campaigns",
+    "on": {"items.campaign_id": "campaigns.id"},
+    "kind": "inner",
+    "filters": [{"col": "active", "op": "eq", "value": true}]
+  },
+  "limit": 5,
+  "explain": true,
+  "format": "ids"
+}

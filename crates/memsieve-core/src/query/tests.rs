@@ -799,7 +799,7 @@ fn spec_to_pred(s: &Spec) -> Predicate {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: crate::proptest_cases(), ..ProptestConfig::default() })]
     #[test]
     fn random_filter_conjunctions_match_naive(specs in prop::collection::vec(spec_strategy(), 0..6)) {
         let fx = build_fixture(80);

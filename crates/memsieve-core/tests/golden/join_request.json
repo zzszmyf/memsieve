@@ -1,0 +1,17 @@
+{
+  "table": "items",
+  "filters": [
+    {"col": "status", "op": "in", "value": [2, 3]},
+    {"col": "bid", "op": "range", "value": [1000, 900000]}
+  ],
+  "join": {
+    "table": "campaigns",
+    "on": {"items.campaign_id": "campaigns.id"},
+    "kind": "left",
+    "filters": [{"col": "active", "op": "eq", "value": true}]
+  },
+  "select": ["items.id", "items.campaign_id", "items.tag", "campaigns.name", "campaigns.budget"],
+  "limit": 8,
+  "offset": 0,
+  "format": "rows"
+}

@@ -1,0 +1,13 @@
+{
+  "table": "items",
+  "filters": [
+    {"col": "status", "op": "eq", "value": 2},
+    {"col": "region", "op": "in", "value": [16, 23, 46, 43, 32, 14]},
+    {"col": "bid", "op": "range", "value": [1000, 900000], "include_lo": true, "include_hi": false},
+    {"col": "tag", "op": "neq", "value": "tag-28"}
+  ],
+  "select": ["items.id", "items.bid", "items.tag", "items.region", "items.score"],
+  "limit": 3,
+  "offset": 1,
+  "format": "rows"
+}

@@ -1,0 +1,48 @@
+{
+  "explain": {
+    "driver": {
+      "est_cardinality": 8,
+      "index": "bitmap",
+      "pred": "region IN [16, 23, 46, 43, 32, 14]"
+    },
+    "final_estimate": 8,
+    "join": {
+      "filters": [
+        "active = true"
+      ],
+      "key_types_match": true,
+      "kind": "inner",
+      "on": [
+        "items.campaign_id = campaigns.id"
+      ],
+      "table": "campaigns"
+    },
+    "predicates": [
+      {
+        "est_cardinality": 9,
+        "index": "bitmap",
+        "pred": "status = 2"
+      },
+      {
+        "est_cardinality": 8,
+        "index": "bitmap",
+        "pred": "region IN [16, 23, 46, 43, 32, 14]"
+      },
+      {
+        "est_cardinality": 50,
+        "index": null,
+        "pred": "bid >= 1000 AND bid <= 900000"
+      },
+      {
+        "est_cardinality": 50,
+        "index": null,
+        "pred": "tag != tag#0"
+      }
+    ],
+    "table": "items"
+  },
+  "ids": [
+    8,
+    47
+  ]
+}

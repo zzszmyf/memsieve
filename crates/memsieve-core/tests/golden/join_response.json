@@ -1,0 +1,70 @@
+{
+  "ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    7,
+    8,
+    10
+  ],
+  "rows": [
+    {
+      "campaigns.budget": 5513413,
+      "campaigns.name": "campaign-0002",
+      "items.campaign_id": 2,
+      "items.id": 0,
+      "items.tag": "tag-28"
+    },
+    {
+      "campaigns.budget": null,
+      "campaigns.name": null,
+      "items.campaign_id": 3,
+      "items.id": 1,
+      "items.tag": "tag-20"
+    },
+    {
+      "campaigns.budget": 5513413,
+      "campaigns.name": "campaign-0002",
+      "items.campaign_id": 2,
+      "items.id": 2,
+      "items.tag": "tag-31"
+    },
+    {
+      "campaigns.budget": 5513413,
+      "campaigns.name": "campaign-0002",
+      "items.campaign_id": 2,
+      "items.id": 3,
+      "items.tag": "tag-28"
+    },
+    {
+      "campaigns.budget": null,
+      "campaigns.name": null,
+      "items.campaign_id": 3,
+      "items.id": 4,
+      "items.tag": "tag-03"
+    },
+    {
+      "campaigns.budget": 4885178,
+      "campaigns.name": "campaign-0004",
+      "items.campaign_id": 4,
+      "items.id": 7,
+      "items.tag": "tag-55"
+    },
+    {
+      "campaigns.budget": 4885178,
+      "campaigns.name": "campaign-0004",
+      "items.campaign_id": 4,
+      "items.id": 8,
+      "items.tag": "tag-35"
+    },
+    {
+      "campaigns.budget": 4885178,
+      "campaigns.name": "campaign-0004",
+      "items.campaign_id": 4,
+      "items.id": 10,
+      "items.tag": "tag-14"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "ids": [
+    8,
+    29,
+    47
+  ],
+  "rows": [
+    {
+      "items.bid": 531925,
+      "items.id": 8,
+      "items.region": 46,
+      "items.score": 0.334636,
+      "items.tag": "tag-35"
+    },
+    {
+      "items.bid": 267048,
+      "items.id": 29,
+      "items.region": 43,
+      "items.score": 0.457815,
+      "items.tag": "tag-29"
+    },
+    {
+      "items.bid": 814318,
+      "items.id": 47,
+      "items.region": 14,
+      "items.score": 0.237498,
+      "items.tag": "tag-05"
+    }
+  ]
+}

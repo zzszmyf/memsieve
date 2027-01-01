@@ -726,7 +726,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+        #![proptest_config(ProptestConfig { cases: crate::proptest_cases(), ..ProptestConfig::default() })]
         #[test]
         fn differential_vs_btreemap_oracle(
             rows in prop::collection::vec((0u32..4, 0u32..4, 0i64..4), 0..30),

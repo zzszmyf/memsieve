@@ -523,7 +523,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+        #![proptest_config(ProptestConfig { cases: crate::proptest_cases(), ..ProptestConfig::default() })]
         #[test]
         fn incremental_maintenance_equals_rebuild(keys in prop::collection::vec((any::<u32>(), any::<i64>(), any::<u64>()), 0..80)) {
             let schema = test_schema();

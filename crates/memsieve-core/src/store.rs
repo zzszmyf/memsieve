@@ -685,7 +685,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+        #![proptest_config(ProptestConfig { cases: crate::proptest_cases(), ..ProptestConfig::default() })]
         #[test]
         fn model_based_ops_match_naive_store(ops in prop::collection::vec(op_strategy(), 0..120)) {
             let mut s = RowStore::new(schema());
