@@ -1,0 +1,392 @@
+//! In-memory table combining the row store with indexes.
+
+use crate::batch::{ApplyStats, WriteBatch};
+use crate::schema::{ColumnType, TableSchema};
+use crate::store::{RowStore, StoreError};
+use crate::value::{Dictionary, RowId, Value, ValueError, ValueRef};
+use hashbrown::HashMap;
+use serde_json::Value as JsonValue;
+use std::sync::Arc;
+
+/// Errors produced by table operations.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TableError {
+    /// Row-store error.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// A key slice has the wrong number of values.
+    #[error("primary key expects {expected} values, got {got}")]
+    KeyWidthMismatch {
+        /// Number of key columns.
+        expected: usize,
+        /// Provided key width.
+        got: usize,
+    },
+    /// A key value has the wrong type for its column.
+    #[error("type mismatch for key column {col}: expected {expected}, got {got}")]
+    KeyTypeMismatch {
+        /// Schema column index.
+        col: usize,
+        /// Expected column type.
+        expected: ColumnType,
+        /// Provided value type.
+        got: ColumnType,
+    },
+    /// Primary key already exists (plain inserts reject duplicates).
+    #[error("duplicate primary key")]
+    DuplicateKey,
+    /// Column name not found in the schema.
+    #[error("unknown column: {0}")]
+    UnknownColumn(String),
+    /// Value conversion error.
+    #[error(transparent)]
+    Value(#[from] ValueError),
+}
+
+/// Result of an upsert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertOutcome {
+    /// A new row was inserted with the given id.
+    Inserted(RowId),
+    /// An existing row with the same primary key was updated.
+    Updated(RowId),
+}
+
+/// In-memory table: columnar store plus (incrementally maintained) indexes.
+///
+/// For issue #5 the primary-key lookup uses a plain key map; issue #6 replaces
+/// it with the dedicated hash index (same observable semantics).
+#[derive(Debug, Clone)]
+pub struct Table {
+    schema: Arc<TableSchema>,
+    store: RowStore,
+    by_key: HashMap<Vec<Value>, RowId>,
+}
+
+impl Table {
+    /// Creates an empty table for `schema`.
+    pub fn new(schema: TableSchema) -> Self {
+        Self::from_shared(Arc::new(schema))
+    }
+
+    /// Creates an empty table from a shared schema handle.
+    pub fn from_shared(schema: Arc<TableSchema>) -> Self {
+        let store = RowStore::new(Arc::clone(&schema));
+        Self {
+            schema,
+            store,
+            by_key: HashMap::new(),
+        }
+    }
+
+    /// Table schema.
+    pub fn schema(&self) -> &TableSchema {
+        &self.schema
+    }
+
+    /// Shared schema handle.
+    pub fn schema_arc(&self) -> &Arc<TableSchema> {
+        &self.schema
+    }
+
+    /// Underlying row store.
+    pub fn store(&self) -> &RowStore {
+        &self.store
+    }
+
+    /// Mutable row store access (bypasses index maintenance; for tests only).
+    #[doc(hidden)]
+    pub fn store_mut(&mut self) -> &mut RowStore {
+        &mut self.store
+    }
+
+    /// Number of live rows.
+    pub fn live_count(&self) -> usize {
+        self.store.live_count()
+    }
+
+    /// Number of allocated row slots.
+    pub fn row_count(&self) -> usize {
+        self.store.row_count()
+    }
+
+    /// Column index by name.
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.schema.column_index(name)
+    }
+
+    /// Column type by name.
+    pub fn column_type(&self, name: &str) -> Option<ColumnType> {
+        self.schema.column_type(name)
+    }
+
+    /// Resolves a JSON literal for a column using the schema and dictionary.
+    pub fn resolve_value(
+        &self,
+        column: &str,
+        json: &JsonValue,
+        dict: &Dictionary,
+    ) -> Result<Value, TableError> {
+        let idx = self
+            .schema
+            .column_index(column)
+            .ok_or_else(|| TableError::UnknownColumn(column.to_string()))?;
+        let ty = self.schema.columns()[idx].ty;
+        Value::from_json(ty, json, Some(dict)).map_err(TableError::Value)
+    }
+
+    /// Extracts and validates the primary key from a full row.
+    pub fn extract_key(&self, values: &[Value]) -> Result<Vec<Value>, TableError> {
+        if values.len() != self.schema.column_count() {
+            return Err(StoreError::ValueCountMismatch {
+                expected: self.schema.column_count(),
+                got: values.len(),
+            }
+            .into());
+        }
+        let mut key = Vec::with_capacity(self.schema.primary_key_columns().len());
+        for &col in self.schema.primary_key_columns() {
+            let expected = self.schema.columns()[col].ty;
+            let got = values[col].ty();
+            if got != expected {
+                return Err(TableError::KeyTypeMismatch { col, expected, got });
+            }
+            key.push(values[col]);
+        }
+        Ok(key)
+    }
+
+    fn validate_key(&self, key: &[Value]) -> Result<(), TableError> {
+        let pk = self.schema.primary_key_columns();
+        if key.len() != pk.len() {
+            return Err(TableError::KeyWidthMismatch {
+                expected: pk.len(),
+                got: key.len(),
+            });
+        }
+        for (&col, value) in pk.iter().zip(key) {
+            let expected = self.schema.columns()[col].ty;
+            let got = value.ty();
+            if got != expected {
+                return Err(TableError::KeyTypeMismatch { col, expected, got });
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks up a row by primary key, returning `None` if absent or invalid.
+    pub fn lookup_key(&self, key: &[Value]) -> Option<RowId> {
+        self.lookup_key_checked(key).ok().flatten()
+    }
+
+    /// Looks up a row by primary key with structured key validation errors.
+    pub fn lookup_key_checked(&self, key: &[Value]) -> Result<Option<RowId>, TableError> {
+        self.validate_key(key)?;
+        Ok(self.by_key.get(key).copied())
+    }
+
+    /// True if a row with this primary key exists.
+    pub fn contains_key(&self, key: &[Value]) -> bool {
+        self.lookup_key(key).is_some()
+    }
+
+    /// Inserts a new row; rejects duplicate primary keys.
+    pub fn insert_row(&mut self, values: &[Value]) -> Result<RowId, TableError> {
+        let key = self.extract_key(values)?;
+        if self.by_key.contains_key(&key) {
+            return Err(TableError::DuplicateKey);
+        }
+        let row = self.store.insert_row(values)?;
+        self.by_key.insert(key, row);
+        Ok(row)
+    }
+
+    /// Inserts a new row or updates the existing row with the same key.
+    pub fn upsert_row(&mut self, values: &[Value]) -> Result<UpsertOutcome, TableError> {
+        let key = self.extract_key(values)?;
+        if let Some(&row) = self.by_key.get(&key) {
+            self.store.update_row(row, values)?;
+            Ok(UpsertOutcome::Updated(row))
+        } else {
+            let row = self.store.insert_row(values)?;
+            self.by_key.insert(key, row);
+            Ok(UpsertOutcome::Inserted(row))
+        }
+    }
+
+    /// Deletes the row with this primary key; returns whether it existed.
+    pub fn delete_by_key(&mut self, key: &[Value]) -> Result<bool, TableError> {
+        self.validate_key(key)?;
+        let Some(row) = self.by_key.remove(key) else {
+            return Ok(false);
+        };
+        self.store.delete_row(row)?;
+        Ok(true)
+    }
+
+    /// Applies a batch of upserts/deletes.
+    pub fn apply_batch(&mut self, batch: &WriteBatch) -> Result<ApplyStats, TableError> {
+        batch.apply(self)
+    }
+
+    /// Returns a copy of all values of a live row.
+    pub fn get_row(&self, row: RowId) -> Result<Vec<Value>, StoreError> {
+        self.store.get_row(row)
+    }
+
+    /// Returns a cell value for a live row.
+    pub fn get_value(&self, row: RowId, col: usize) -> ValueRef<'_> {
+        self.store.get_value(row, col)
+    }
+
+    /// Returns a cell value for a live row with structured errors.
+    pub fn get_value_checked(&self, row: RowId, col: usize) -> Result<Value, StoreError> {
+        self.store.get_value_checked(row, col)
+    }
+
+    /// Approximate heap usage in bytes.
+    pub fn memory_usage(&self) -> usize {
+        let key_bytes: usize = self
+            .by_key
+            .keys()
+            .map(|k| k.capacity() * std::mem::size_of::<Value>() + 16)
+            .sum();
+        self.store.memory_usage() + key_bytes + self.by_key.capacity() * (16 + 8)
+    }
+
+    /// Verifies store and index invariants.
+    pub fn check_invariants(&self) -> Result<(), String> {
+        self.store.check_invariants()?;
+        if self.by_key.len() != self.store.live_count() {
+            return Err(format!(
+                "key map has {} entries but store has {} live rows",
+                self.by_key.len(),
+                self.store.live_count()
+            ));
+        }
+        for (key, &row) in &self.by_key {
+            if !self.store.is_alive(row) {
+                return Err(format!("key map points at dead row {row}"));
+            }
+            let row_vals = self.store.get_row(row).map_err(|e| e.to_string())?;
+            let actual = self.extract_key(&row_vals).map_err(|e| e.to_string())?;
+            if actual != *key {
+                return Err(format!(
+                    "key map entry for row {row} disagrees with row values"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{ColumnType, TableSchema};
+    use crate::value::{Dictionary, Value, ValueError};
+
+    fn schema() -> TableSchema {
+        TableSchema::builder("t")
+            .columns([
+                ("k", ColumnType::U32),
+                ("v", ColumnType::U64),
+                ("tag", ColumnType::Tag32),
+            ])
+            .primary_key(["k"])
+            .bitmap_columns(["tag"])
+            .build()
+            .unwrap()
+    }
+
+    fn row(k: u32, v: u64, tag: u32) -> Vec<Value> {
+        vec![Value::U32(k), Value::U64(v), Value::Tag32(tag)]
+    }
+
+    #[test]
+    fn insert_lookup_delete_by_key() {
+        let mut t = Table::new(schema());
+        let r0 = t.insert_row(&row(1, 10, 0)).unwrap();
+        let r1 = t.insert_row(&row(2, 20, 1)).unwrap();
+        assert_eq!(t.lookup_key(&[Value::U32(1)]), Some(r0));
+        assert_eq!(t.lookup_key(&[Value::U32(2)]), Some(r1));
+        assert_eq!(t.lookup_key(&[Value::U32(3)]), None);
+        assert!(t.contains_key(&[Value::U32(1)]));
+        assert_eq!(t.live_count(), 2);
+        assert_eq!(t.row_count(), 2);
+        assert_eq!(t.get_row(r0).unwrap(), row(1, 10, 0));
+        assert!(matches!(
+            t.insert_row(&row(1, 99, 0)),
+            Err(TableError::DuplicateKey)
+        ));
+        assert!(t.delete_by_key(&[Value::U32(1)]).unwrap());
+        assert!(!t.delete_by_key(&[Value::U32(1)]).unwrap());
+        assert_eq!(t.live_count(), 1);
+        assert_eq!(t.lookup_key(&[Value::U32(1)]), None);
+        t.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn composite_key_validation_errors() {
+        let mut t = Table::new(schema());
+        assert!(matches!(
+            t.lookup_key_checked(&[]),
+            Err(TableError::KeyWidthMismatch {
+                expected: 1,
+                got: 0
+            })
+        ));
+        assert!(matches!(
+            t.lookup_key_checked(&[Value::U64(1)]),
+            Err(TableError::KeyTypeMismatch { col: 0, .. })
+        ));
+        assert!(matches!(
+            t.insert_row(&[Value::U32(1)]),
+            Err(TableError::Store(
+                crate::store::StoreError::ValueCountMismatch { .. }
+            ))
+        ));
+        assert!(matches!(
+            t.delete_by_key(&[Value::U64(1)]),
+            Err(TableError::KeyTypeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn update_row_via_upsert() {
+        let mut t = Table::new(schema());
+        let r = t.insert_row(&row(1, 10, 0)).unwrap();
+        let outcome = t.upsert_row(&row(1, 11, 1)).unwrap();
+        assert_eq!(outcome, UpsertOutcome::Updated(r));
+        assert_eq!(t.get_row(r).unwrap(), row(1, 11, 1));
+        let outcome = t.upsert_row(&row(2, 22, 2)).unwrap();
+        assert!(matches!(outcome, UpsertOutcome::Inserted(_)));
+        assert_eq!(t.live_count(), 2);
+    }
+
+    #[test]
+    fn resolves_literals_against_schema_and_dictionary() {
+        let mut t = Table::new(schema());
+        let mut d = Dictionary::new();
+        let tag = d.intern("blue");
+        t.insert_row(&row(1, 10, tag)).unwrap();
+        assert_eq!(t.column_index("v"), Some(1));
+        assert_eq!(t.column_type("v"), Some(ColumnType::U64));
+        let v = t
+            .resolve_value("tag", &serde_json::json!("blue"), &d)
+            .unwrap();
+        assert_eq!(v, Value::Tag32(tag));
+        assert!(matches!(
+            t.resolve_value("tag", &serde_json::json!("missing"), &d),
+            Err(TableError::Value(ValueError::UnknownTag(_)))
+        ));
+        assert!(matches!(
+            t.resolve_value("missing", &serde_json::json!(1), &d),
+            Err(TableError::UnknownColumn(_))
+        ));
+        assert!(matches!(
+            t.resolve_value("v", &serde_json::json!("x"), &d),
+            Err(TableError::Value(ValueError::TypeMismatch { .. }))
+        ));
+    }
+}

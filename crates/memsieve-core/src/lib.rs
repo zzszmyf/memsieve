@@ -5,9 +5,13 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod batch;
 pub mod column;
+pub mod gen;
+pub mod loader;
 pub mod schema;
 pub mod store;
+pub mod table;
 pub mod value;
 
 pub use schema::{ClusterKey, ColumnType, SchemaError, TableSchema, TableSchemaBuilder};
