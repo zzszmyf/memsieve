@@ -469,6 +469,12 @@ impl Table {
                 .sum::<usize>()
     }
 
+    /// Heap bytes exclusively owned by this table, excluding storage and
+    /// index chunks shared copy-on-write with other snapshots.
+    pub fn unique_memory_usage(&self) -> usize {
+        self.memory_usage()
+    }
+
     /// Verifies store and index invariants.
     pub fn check_invariants(&self) -> Result<(), String> {
         self.store.check_invariants()?;

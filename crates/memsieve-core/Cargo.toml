@@ -7,6 +7,7 @@ repository.workspace = true
 description = "In-memory table engine: columnar storage, bitmap indexes, filters, joins and snapshots"
 
 [dependencies]
+arc-swap = "1"
 hashbrown = "0.17"
 roaring = "0.12"
 serde = { version = "1", features = ["derive"] }

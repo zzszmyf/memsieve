@@ -170,3 +170,37 @@ Each `*_response.json` is the exact JSON produced by
 `execute_request_json` for the corresponding request against that dataset.
 Regenerate intentionally with `UPDATE_GOLDEN=1 cargo test -p memsieve-core --test golden`.
 FFI/Go tests can reuse the same NDJSON files and expected responses.
+
+## Engine, snapshots and batches (Rust API)
+
+`memsieve_core::engine` exposes the concurrent engine used by the FFI:
+
+- `Catalog` (aliased as `Snapshot`) is an immutable point-in-time catalog:
+  `generation: u64`, `BTreeMap<String, Arc<TableSnapshot>>`, and the engine
+  `Dictionary`. `TableSnapshot` wraps an immutable `Table` (`table()`,
+  `schema()`, `live_count()`, `memory_usage()`, `unique_memory_usage()`,
+  `Deref<Target = Table>`).
+- `Engine` owns `ArcSwap<Catalog>`. `engine.snapshot() -> Arc<Catalog>` is a
+  lock-free acquire-load (`ArcSwap::load_full`); queries run fully against the
+  pinned catalog (`Catalog::query`, `Catalog::query_json`, `Engine::query`,
+  `Engine::query_json`) and never take locks.
+- Writers are serialized by an internal `Mutex<()>` single-writer gate.
+  `create_table(TableSchema) -> Result<u64, EngineError>`,
+  `replace_table(Table) -> Result<u64, EngineError>`,
+  `drop_table(&str) -> Result<u64, EngineError>` and
+  `apply_batch(&str, WriteBatch) -> Result<ApplyStats, EngineError>` build a
+  new catalog privately and publish it with `ArcSwap::store` (release
+  ordering). Every successful publication increments `generation` by one;
+  errors leave the published snapshot and generation unchanged.
+- `Engine::stats() -> EngineStats` / `stats_json()` expose `generation`,
+  table names/row counts, memory (`memory_usage`, `unique_memory_usage`,
+  `shared_memory_usage`), `live_snapshots`, `stale_snapshots` and
+  `applied_batches`.
+- Snapshot lifecycle: obsolete catalogs stay alive while readers hold their
+  `Arc` and are freed on the last drop. The engine tracks weak references to
+  published catalogs; `live_snapshots()`, `stale_snapshots()` and `gc()`
+  (prunes dead weak entries -> `GcStats { pruned, live_snapshots }`) expose
+  this to metrics.
+- Memory ordering: `ArcSwap::store` is a release-store and `load_full` an
+  acquire-load; the immutable catalog is fully constructed before publish and
+  never mutated afterwards, so readers observe a consistent snapshot.
