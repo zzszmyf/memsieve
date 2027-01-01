@@ -10,8 +10,11 @@
 
 use super::{mix_hash, shard_bits_for, IndexError};
 use crate::schema::{ClusterKey, ColumnType, SchemaError, TableSchema};
+use crate::snapshot::codec::{BinReader, BinWriter};
+use crate::snapshot::SnapshotError;
 use crate::store::RowStore;
 use crate::value::{RowId, Value};
+use std::io::{Read, Write};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -1025,6 +1028,222 @@ impl ClusterIndex {
             len: self.len,
         }
     }
+
+    /// Writes the shard/chunk layout, flat encoded keys and row ids directly
+    /// (no sorting or re-encoding on load).
+    pub(crate) fn write_snapshot<W: Write>(
+        &self,
+        w: &mut BinWriter<W>,
+    ) -> Result<(), SnapshotError> {
+        w.u32(self.hash_cols.len() as u32)?;
+        for &c in &self.hash_cols {
+            w.u32(c as u32)?;
+        }
+        w.u32(self.cluster_cols.len() as u32)?;
+        for &c in &self.cluster_cols {
+            w.u32(c as u32)?;
+        }
+        w.u8(u8::from(self.reversed))?;
+        w.u32(self.shard_bits)?;
+        w.u64(self.len as u64)?;
+        w.u32((self.hash_width + self.cluster_width) as u32)?;
+        let shard_count = 1usize << self.shard_bits;
+        w.u32(shard_count as u32)?;
+        for shard in &self.shards {
+            match shard {
+                None => w.u8(0)?,
+                Some(shard) => {
+                    w.u8(1)?;
+                    w.u32(shard.chunks.len() as u32)?;
+                    for chunk in &shard.chunks {
+                        w.u32(chunk.rows.len() as u32)?;
+                        w.bytes(&chunk.keys)?;
+                        for &row in &chunk.rows {
+                            w.u32(row)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_u32_list<R: Read>(
+        r: &mut BinReader<R>,
+        ctx: &str,
+    ) -> Result<Vec<usize>, SnapshotError> {
+        let n = r.u32(ctx)? as usize;
+        if (n as u64).saturating_mul(4) > r.remaining() {
+            return Err(SnapshotError::Corrupt(format!(
+                "{ctx}: length {n} exceeds remaining snapshot bytes"
+            )));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(r.u32(ctx)? as usize);
+        }
+        Ok(out)
+    }
+
+    /// Reads a cluster index written by [`write_snapshot`](Self::write_snapshot),
+    /// validating its declared columns/reversal against the schema and
+    /// reconstructing shards/chunks directly.
+    pub(crate) fn read_snapshot<R: Read>(
+        r: &mut BinReader<R>,
+        schema: &TableSchema,
+        key: &ClusterKey,
+        store: &RowStore,
+    ) -> Result<Self, SnapshotError> {
+        let ctx = format!("table '{}' cluster index", schema.name());
+        let hash_cols = Self::read_u32_list(r, &ctx)?;
+        let cluster_cols = Self::read_u32_list(r, &ctx)?;
+        let reversed_byte = r.u8(&ctx)?;
+        let reversed = match reversed_byte {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(SnapshotError::Corrupt(format!(
+                    "{ctx}: invalid reversed flag byte {other}"
+                )))
+            }
+        };
+        let shard_bits = r.u32(&ctx)?;
+        let len_u64 = r.u64(&ctx)?;
+        if len_u64 > u64::from(u32::MAX) {
+            return Err(SnapshotError::Corrupt(format!(
+                "{ctx}: entry count {len_u64} exceeds row-id space"
+            )));
+        }
+        let len = len_u64 as usize;
+        let key_width = r.u32(&ctx)? as usize;
+        let shard_count = r.u32(&ctx)? as usize;
+
+        let expected_hash = schema
+            .resolve_columns(&key.hash_columns, "cluster key")
+            .map_err(|e| SnapshotError::Schema(e.to_string()))?;
+        let expected_cluster = schema
+            .resolve_columns(&key.cluster_columns, "cluster key")
+            .map_err(|e| SnapshotError::Schema(e.to_string()))?;
+        if hash_cols != expected_hash
+            || cluster_cols != expected_cluster
+            || reversed != key.reversed
+        {
+            return Err(SnapshotError::Schema(format!(
+                "{ctx}: stored cluster key metadata does not match schema declaration"
+            )));
+        }
+        let mut idx = Self::from_indices(schema, hash_cols, cluster_cols, reversed)
+            .map_err(|e| SnapshotError::Schema(e.to_string()))?;
+        let expected_width = idx.hash_width + idx.cluster_width;
+        if key_width != expected_width {
+            return Err(SnapshotError::Schema(format!(
+                "{ctx}: stored key width {key_width} does not match schema width {expected_width}"
+            )));
+        }
+        if len != store.live_count() {
+            return Err(SnapshotError::Corrupt(format!(
+                "{ctx}: has {len} entries but store has {} live rows",
+                store.live_count()
+            )));
+        }
+        if idx.hash_width == 0 && shard_bits != 0 {
+            return Err(SnapshotError::Corrupt(format!(
+                "{ctx}: index without hash columns has nonzero shard bits {shard_bits}"
+            )));
+        }
+        if shard_bits > 24
+            || shard_count != 1usize << shard_bits
+            || shard_count as u64 > r.remaining()
+            || shard_count > (len.max(1).next_power_of_two().saturating_mul(2)).max(64)
+        {
+            return Err(SnapshotError::Corrupt(format!(
+                "{ctx}: invalid shard layout shard_bits={shard_bits} shard_count={shard_count}"
+            )));
+        }
+        let mask = shard_count - 1;
+        let mut shards: Vec<Option<Arc<ClusterShard>>> = Vec::with_capacity(shard_count);
+        let mut total = 0usize;
+        for shard_idx in 0..shard_count {
+            match r.u8(&ctx)? {
+                0 => shards.push(None),
+                1 => {
+                    let chunk_count = r.u32(&ctx)? as usize;
+                    let min_chunk_bytes = expected_width.saturating_add(4) as u64;
+                    if (chunk_count as u64).saturating_mul(min_chunk_bytes) > r.remaining() {
+                        return Err(SnapshotError::Corrupt(format!(
+                            "{ctx}: shard {shard_idx} chunk count {chunk_count} exceeds remaining snapshot bytes"
+                        )));
+                    }
+                    let mut shard = ClusterShard::new(expected_width);
+                    for _ in 0..chunk_count {
+                        let chunk_len = r.u32(&ctx)? as usize;
+                        if chunk_len == 0 || chunk_len > 1024 {
+                            return Err(SnapshotError::Corrupt(format!(
+                                "{ctx}: invalid cluster chunk length {chunk_len}"
+                            )));
+                        }
+                        let key_bytes_len =
+                            chunk_len.checked_mul(expected_width).ok_or_else(|| {
+                                SnapshotError::Corrupt(format!(
+                                    "{ctx}: cluster chunk size overflow"
+                                ))
+                            })?;
+                        let row_bytes = chunk_len.checked_mul(4).ok_or_else(|| {
+                            SnapshotError::Corrupt(format!("{ctx}: cluster chunk size overflow"))
+                        })?;
+                        if (key_bytes_len + row_bytes) as u64 > r.remaining() {
+                            return Err(SnapshotError::Corrupt(format!(
+                                "{ctx}: cluster chunk exceeds remaining snapshot bytes"
+                            )));
+                        }
+                        let keys = r.bytes(key_bytes_len, &ctx)?;
+                        if idx.hash_width > 0 {
+                            let expected_shard =
+                                (mix_hash(&keys[..idx.hash_width]) as usize) & mask;
+                            if expected_shard != shard_idx {
+                                return Err(SnapshotError::Corrupt(format!(
+                                    "{ctx}: cluster entry stored in shard {shard_idx}, expected shard {expected_shard}"
+                                )));
+                            }
+                        }
+                        let mut rows = Vec::with_capacity(chunk_len);
+                        for _ in 0..chunk_len {
+                            let row = r.u32(&ctx)?;
+                            if row as usize >= store.row_count() || !store.is_alive(row) {
+                                return Err(SnapshotError::Corrupt(format!(
+                                    "{ctx}: cluster index entry points at non-live row {row}"
+                                )));
+                            }
+                            rows.push(row);
+                        }
+                        shard.len += chunk_len;
+                        shard.chunks.push(Arc::new(ClusterChunk {
+                            keys,
+                            rows,
+                            key_width: expected_width,
+                        }));
+                    }
+                    shard.refresh_memory();
+                    total += shard.len;
+                    shards.push(Some(Arc::new(shard)));
+                }
+                other => {
+                    return Err(SnapshotError::Corrupt(format!(
+                        "{ctx}: invalid shard presence byte {other}"
+                    )))
+                }
+            }
+        }
+        if total != len {
+            return Err(SnapshotError::Corrupt(format!(
+                "{ctx}: shard entries {total} disagree with entry count {len}"
+            )));
+        }
+        idx.shard_bits = shard_bits;
+        idx.shards = shards;
+        idx.len = len;
+        Ok(idx)
+    }
 }
 
 #[cfg(test)]
@@ -1384,6 +1603,69 @@ mod tests {
             prop_assert_eq!(idx.scan_all().collect::<Vec<_>>(), remaining);
         }
     }
+
+    #[test]
+    fn snapshot_round_trip_restores_chunk_memory_accounting() {
+        use crate::snapshot::codec::{BinReader, BinWriter};
+        let s = schema();
+        let key = &s.cluster_keys()[0];
+        let store_schema = Arc::new(s.clone());
+        let mut store = RowStore::new(Arc::clone(&store_schema));
+        let mut idx = ClusterIndex::new(&s, key).unwrap();
+        for i in 0..90u32 {
+            let vals = vec![
+                Value::U32(i % 5),
+                Value::U32(i % 3),
+                Value::U32((i * 7) % 11),
+                Value::I64(i as i64 - 30),
+                Value::U64(i as u64),
+            ];
+            let row = store.insert_row(&vals).unwrap();
+            idx.insert_row(row, &vals).unwrap();
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut w = BinWriter::new(&mut bytes);
+            idx.write_snapshot(&mut w).unwrap();
+        }
+        let mut r = BinReader::new(&bytes[..], bytes.len() as u64);
+        let mut loaded = ClusterIndex::read_snapshot(&mut r, &s, key, &store).unwrap();
+        fn recompute(idx: &ClusterIndex) -> usize {
+            let shards: usize = idx
+                .shards
+                .iter()
+                .flatten()
+                .map(|shard| {
+                    shard.chunks.iter().map(|c| c.memory_usage()).sum::<usize>()
+                        + shard.chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>()
+                })
+                .sum();
+            shards
+                + idx.shards.capacity() * std::mem::size_of::<Option<Arc<ClusterShard>>>()
+                + std::mem::size_of::<ClusterIndex>()
+        }
+        assert_eq!(loaded.len(), 90);
+        assert_eq!(loaded.memory_usage(), recompute(&loaded));
+        assert_eq!(
+            loaded.scan_all().collect::<Vec<_>>(),
+            idx.scan_all().collect::<Vec<_>>()
+        );
+        // Mutating the restored index keeps cached accounting in sync.
+        let first = store.get_row(0).unwrap();
+        loaded.erase_row(0, &first).unwrap();
+        assert_eq!(loaded.memory_usage(), recompute(&loaded));
+        assert_eq!(loaded.len(), 89);
+
+        // Wrong declared reversal is rejected as a schema mismatch.
+        let mut wrong = key.clone();
+        wrong.reversed = !wrong.reversed;
+        let mut r = BinReader::new(&bytes[..], bytes.len() as u64);
+        assert!(matches!(
+            ClusterIndex::read_snapshot(&mut r, &s, &wrong, &store),
+            Err(SnapshotError::Schema(_))
+        ));
+    }
+
     #[test]
     fn cluster_shard_cached_memory_matches_chunks() {
         fn recompute(shard: &ClusterShard) -> usize {

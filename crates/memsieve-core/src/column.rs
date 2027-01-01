@@ -7,8 +7,11 @@
 //! memory proportional to the touched chunks rather than the whole column.
 
 use crate::schema::ColumnType;
+use crate::snapshot::codec::{self, BinReader, BinWriter};
+use crate::snapshot::SnapshotError;
 use crate::store::{StoreError, CHUNK_SIZE};
 use crate::value::{Value, ValueRef};
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 /// Rows per copy-on-write leaf chunk.
@@ -169,6 +172,92 @@ impl Chunk {
             Chunk::F64(v) => v.reserve(additional),
             Chunk::Bool(v) => v.reserve(additional),
         }
+    }
+
+    fn append_le(&self, out: &mut Vec<u8>) {
+        match self {
+            Chunk::U32(v) | Chunk::Tag32(v) => {
+                for &x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Chunk::U64(v) => {
+                for &x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Chunk::I64(v) => {
+                for &x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Chunk::F64(v) => {
+                for &x in v {
+                    out.extend_from_slice(&x.to_bits().to_le_bytes());
+                }
+            }
+            Chunk::Bool(v) => {
+                for &x in v {
+                    out.push(u8::from(x));
+                }
+            }
+        }
+    }
+
+    fn from_le(ty: ColumnType, raw: &[u8], len: usize, ctx: &str) -> Result<Self, SnapshotError> {
+        let mut out = Chunk::with_capacity(ty, LEAF_CHUNK_SIZE);
+        debug_assert_eq!(raw.len(), len * ty.encoded_width());
+        match &mut out {
+            Chunk::U32(v) | Chunk::Tag32(v) => {
+                for i in 0..len {
+                    let off = i * 4;
+                    v.push(u32::from_le_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                    ]));
+                }
+            }
+            Chunk::U64(v) => {
+                for i in 0..len {
+                    let off = i * 8;
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&raw[off..off + 8]);
+                    v.push(u64::from_le_bytes(b));
+                }
+            }
+            Chunk::I64(v) => {
+                for i in 0..len {
+                    let off = i * 8;
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&raw[off..off + 8]);
+                    v.push(i64::from_le_bytes(b));
+                }
+            }
+            Chunk::F64(v) => {
+                for i in 0..len {
+                    let off = i * 8;
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&raw[off..off + 8]);
+                    v.push(f64::from_bits(u64::from_le_bytes(b)));
+                }
+            }
+            Chunk::Bool(v) => {
+                for (i, &b) in raw.iter().enumerate().take(len) {
+                    match b {
+                        0 => v.push(false),
+                        1 => v.push(true),
+                        other => {
+                            return Err(SnapshotError::Corrupt(format!(
+                                "{ctx}: invalid bool byte {other} at row {i}"
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -390,6 +479,90 @@ impl ColumnData {
             memory_bytes,
         }
     }
+
+    /// Assembles a column from already-decoded leaf chunks and recomputes the
+    /// cached memory accounting from the actual buffer capacities.
+    fn from_chunks(ty: ColumnType, chunks: Vec<Arc<Chunk>>, len: usize) -> Self {
+        let memory_bytes = chunks.iter().map(|c| c.memory_usage()).sum::<usize>()
+            + chunks.capacity() * std::mem::size_of::<Arc<Chunk>>();
+        Self {
+            ty,
+            chunks,
+            len,
+            memory_bytes,
+        }
+    }
+
+    /// Writes the column block: type tag, length, chunk count and raw
+    /// little-endian typed values for each leaf chunk.
+    pub(crate) fn write_snapshot<W: Write>(
+        &self,
+        w: &mut BinWriter<W>,
+    ) -> Result<(), SnapshotError> {
+        w.u8(codec::type_tag(self.ty))?;
+        w.u64(self.len as u64)?;
+        w.u32(self.chunks.len() as u32)?;
+        let mut buf = Vec::with_capacity(LEAF_CHUNK_SIZE * self.element_size());
+        for chunk in &self.chunks {
+            w.u32(chunk.len() as u32)?;
+            buf.clear();
+            chunk.append_le(&mut buf);
+            w.bytes(&buf)?;
+        }
+        Ok(())
+    }
+
+    /// Reads a column block written by [`write_snapshot`](Self::write_snapshot),
+    /// validating the stored type and chunk layout against the schema.
+    pub(crate) fn read_snapshot<R: Read>(
+        r: &mut BinReader<R>,
+        expected_ty: ColumnType,
+        expected_len: usize,
+        ctx: &str,
+    ) -> Result<Self, SnapshotError> {
+        let tag = r.u8(ctx)?;
+        let ty = codec::type_from_tag(tag).ok_or_else(|| {
+            SnapshotError::Corrupt(format!("{ctx}: unknown column type tag {tag}"))
+        })?;
+        if ty != expected_ty {
+            return Err(SnapshotError::Schema(format!(
+                "{ctx}: stored column type {ty} does not match schema type {expected_ty}"
+            )));
+        }
+        let len_u64 = r.u64(ctx)?;
+        if len_u64 != expected_len as u64 {
+            return Err(SnapshotError::Corrupt(format!(
+                "{ctx}: column length {len_u64} does not match table row count {expected_len}"
+            )));
+        }
+        let chunk_count = r.u32(ctx)? as usize;
+        let expected_chunks = expected_len.div_ceil(LEAF_CHUNK_SIZE);
+        if chunk_count != expected_chunks {
+            return Err(SnapshotError::Corrupt(format!(
+                "{ctx}: has {chunk_count} leaf chunks, expected {expected_chunks}"
+            )));
+        }
+        let width = ty.encoded_width();
+        let mut chunks = Vec::with_capacity(chunk_count);
+        let mut remaining = expected_len;
+        for ci in 0..chunk_count {
+            let clen = r.u32(ctx)? as usize;
+            let want = remaining.min(LEAF_CHUNK_SIZE);
+            if clen != want {
+                return Err(SnapshotError::Corrupt(format!(
+                    "{ctx}: leaf chunk {ci} has {clen} values, expected {want}"
+                )));
+            }
+            let need = clen
+                .checked_mul(width)
+                .ok_or_else(|| SnapshotError::Corrupt(format!("{ctx}: chunk size overflow")))?;
+            let raw = r.bytes(need, ctx)?;
+            let chunk = Chunk::from_le(ty, &raw, clen, ctx)?;
+            chunks.push(Arc::new(chunk));
+            remaining -= clen;
+        }
+        Ok(Self::from_chunks(ty, chunks, expected_len))
+    }
 }
 
 // Keep the coarse chunk size referenced from this module's docs/tests.
@@ -532,6 +705,24 @@ mod tests {
         assert_eq!(deep.memory_usage(), recompute(&deep));
         d.clear();
         assert_eq!(d.memory_usage(), recompute(&d));
+    }
+
+    #[test]
+    fn from_chunks_recomputes_cached_memory() {
+        let mut c = ColumnData::new(ColumnType::F64);
+        for i in 0..130u64 {
+            c.push(Value::F64(i as f64)).unwrap();
+        }
+        let chunks: Vec<Arc<Chunk>> = c.chunks.to_vec();
+        let rebuilt = ColumnData::from_chunks(ColumnType::F64, chunks, c.len());
+        let recomputed = rebuilt
+            .chunks
+            .iter()
+            .map(|ch| ch.memory_usage())
+            .sum::<usize>()
+            + rebuilt.chunks.capacity() * std::mem::size_of::<Arc<Chunk>>();
+        assert_eq!(rebuilt.memory_usage(), recomputed);
+        assert_eq!(rebuilt.get(129), Some(Value::F64(129.0)));
     }
 
     #[test]

@@ -4,9 +4,12 @@ use crate::batch::WriteOp;
 use crate::batch::{ApplyStats, WriteBatch};
 use crate::index::{BitmapIndex, ClusterIndex, IndexError, PrimaryIndex};
 use crate::schema::{ColumnType, TableSchema};
+use crate::snapshot::codec::{BinReader, BinWriter};
+use crate::snapshot::SnapshotError;
 use crate::store::{RowStore, StoreError};
 use crate::value::{Dictionary, RowId, Value, ValueError, ValueRef};
 use serde_json::Value as JsonValue;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 /// Errors produced by table operations.
@@ -603,6 +606,74 @@ impl Table {
             bitmap.check_invariants(&self.store)?;
         }
         Ok(())
+    }
+
+    /// Writes one table block: schema JSON, row store columns/liveness/free
+    /// list, primary index shards, cluster index chunks and bitmap postings.
+    pub(crate) fn write_snapshot<W: Write>(
+        &self,
+        w: &mut BinWriter<W>,
+    ) -> Result<(), SnapshotError> {
+        let schema_json = serde_json::to_string(self.schema.as_ref())
+            .map_err(|e| SnapshotError::Schema(format!("serialize schema: {e}")))?;
+        w.str(&schema_json)?;
+        self.store.write_snapshot(w)?;
+        self.primary.write_snapshot(w)?;
+        w.u32(self.clusters.len() as u32)?;
+        for cluster in &self.clusters {
+            cluster.write_snapshot(w)?;
+        }
+        w.u32(self.bitmaps.len() as u32)?;
+        for bitmap in &self.bitmaps {
+            bitmap.write_snapshot(w)?;
+        }
+        Ok(())
+    }
+
+    /// Reads and validates a table block written by [`write_snapshot`].
+    pub(crate) fn read_snapshot<R: Read>(r: &mut BinReader<R>) -> Result<Self, SnapshotError> {
+        let schema_json = r.string("table schema JSON")?;
+        let schema: TableSchema = serde_json::from_str(&schema_json)
+            .map_err(|e| SnapshotError::Schema(format!("invalid embedded schema JSON: {e}")))?;
+        let schema = Arc::new(schema);
+        let name = schema.name().to_string();
+        let store = RowStore::read_snapshot(r, Arc::clone(&schema))?;
+        let key_types: Vec<ColumnType> = schema
+            .primary_key_columns()
+            .iter()
+            .map(|&c| schema.columns()[c].ty)
+            .collect();
+        let primary = PrimaryIndex::read_snapshot(r, key_types, &store)?;
+        let cluster_count = r.u32("cluster index count")? as usize;
+        if cluster_count != schema.cluster_keys().len() {
+            return Err(SnapshotError::Schema(format!(
+                "table '{name}': snapshot has {cluster_count} cluster indexes, schema declares {}",
+                schema.cluster_keys().len()
+            )));
+        }
+        let mut clusters = Vec::with_capacity(cluster_count);
+        for key in schema.cluster_keys() {
+            clusters.push(ClusterIndex::read_snapshot(r, &schema, key, &store)?);
+        }
+        let bitmap_count = r.u32("bitmap index count")? as usize;
+        if bitmap_count != schema.bitmap_columns().len() {
+            return Err(SnapshotError::Schema(format!(
+                "table '{name}': snapshot has {bitmap_count} bitmap indexes, schema declares {}",
+                schema.bitmap_columns().len()
+            )));
+        }
+        let mut bitmaps = Vec::with_capacity(bitmap_count);
+        for &col in schema.bitmap_columns() {
+            let ty = schema.columns()[col].ty;
+            bitmaps.push(BitmapIndex::read_snapshot(r, col, ty, &store)?);
+        }
+        Ok(Self {
+            schema,
+            store,
+            primary,
+            clusters,
+            bitmaps,
+        })
     }
 }
 

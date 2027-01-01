@@ -403,6 +403,21 @@ impl Dictionary {
         Self::default()
     }
 
+    /// Rebuilds a dictionary from an ordered string list (snapshot load).
+    ///
+    /// Returns an error if any string appears twice, preserving the
+    /// append-only unique-id invariant.
+    pub(crate) fn from_raw_strings(strings: Vec<String>) -> Result<Self, String> {
+        let mut map = HashMap::with_capacity(strings.len());
+        for (i, s) in strings.iter().enumerate() {
+            let id = u32::try_from(i).map_err(|_| "dictionary too large".to_string())?;
+            if map.insert(s.clone(), id).is_some() {
+                return Err(format!("duplicate dictionary string {s:?}"));
+            }
+        }
+        Ok(Self { strings, map })
+    }
+
     /// Returns the existing id for `s`, or appends it and returns the new id.
     pub fn intern(&mut self, s: &str) -> u32 {
         if let Some(&id) = self.map.get(s) {

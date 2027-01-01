@@ -10,10 +10,13 @@
 
 use super::IndexError;
 use crate::schema::ColumnType;
+use crate::snapshot::codec::{self, BinReader, BinWriter};
+use crate::snapshot::SnapshotError;
 use crate::store::RowStore;
 use crate::value::{RowId, Value};
 use hashbrown::HashMap;
 use roaring::RoaringBitmap;
+use std::io::{Read, Write};
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
@@ -613,6 +616,107 @@ impl BitmapIndex {
                 .collect(),
             dirty: self.dirty,
         }
+    }
+
+    /// Writes every distinct value and its effective (delta-materialized)
+    /// roaring bitmap posting using the roaring crate's native serialization.
+    pub(crate) fn write_snapshot<W: Write>(
+        &self,
+        w: &mut BinWriter<W>,
+    ) -> Result<(), SnapshotError> {
+        w.u32(self.col as u32)?;
+        w.u8(codec::type_tag(self.ty))?;
+        w.u32(self.maps.len() as u32)?;
+        for (value, posting) in &self.maps {
+            codec::write_value(w, *value)?;
+            let bm = posting.effective();
+            let size = bm.serialized_size();
+            let size_u32 = u32::try_from(size).map_err(|_| {
+                SnapshotError::Corrupt(format!("posting list for {value} is too large"))
+            })?;
+            w.u32(size_u32)?;
+            bm.serialize_into(&mut *w)?;
+        }
+        Ok(())
+    }
+
+    /// Reads a bitmap index written by [`write_snapshot`](Self::write_snapshot),
+    /// validating its column/type against the schema and rebuilding every
+    /// posting as a base `Arc<RoaringBitmap>` (deltas are not restored).
+    pub(crate) fn read_snapshot<R: Read>(
+        r: &mut BinReader<R>,
+        expected_col: usize,
+        expected_ty: ColumnType,
+        store: &RowStore,
+    ) -> Result<Self, SnapshotError> {
+        let col = r.u32("bitmap index column")? as usize;
+        let tag = r.u8("bitmap index type")?;
+        let ty = codec::type_from_tag(tag).ok_or_else(|| {
+            SnapshotError::Corrupt(format!("unknown bitmap column type tag {tag}"))
+        })?;
+        if col != expected_col || ty != expected_ty {
+            return Err(SnapshotError::Schema(format!(
+                "bitmap index metadata mismatch: snapshot has column {col} type {ty}, schema expects column {expected_col} type {expected_ty}"
+            )));
+        }
+        let distinct = r.u32("bitmap distinct value count")? as usize;
+        if (distinct as u64).saturating_mul(12) > r.remaining() {
+            return Err(SnapshotError::Corrupt(format!(
+                "bitmap index column {col}: distinct value count {distinct} exceeds remaining snapshot bytes"
+            )));
+        }
+        let mut maps: HashMap<Value, Posting> = HashMap::with_capacity(distinct);
+        let mut total = 0u64;
+        for _ in 0..distinct {
+            let value = codec::read_value(r, ty)?;
+            let len = r.u32("bitmap posting length")? as usize;
+            if len == 0 || len as u64 > r.remaining() {
+                return Err(SnapshotError::Corrupt(format!(
+                    "bitmap posting for {value} has invalid length {len}"
+                )));
+            }
+            let mut take = (&mut *r).take(len as u64);
+            let bm = RoaringBitmap::deserialize_from(&mut take).map_err(|e| {
+                SnapshotError::Corrupt(format!("invalid roaring posting for {value}: {e}"))
+            })?;
+            if take.limit() != 0 {
+                return Err(SnapshotError::Corrupt(format!(
+                    "roaring posting for {value} has {} trailing bytes",
+                    take.limit()
+                )));
+            }
+            if bm.is_empty() {
+                return Err(SnapshotError::Corrupt(format!(
+                    "bitmap index column {col} has an empty posting list for {value}"
+                )));
+            }
+            if let Some(max) = bm.iter().max() {
+                if max as usize >= store.row_count() || !store.is_alive(max) {
+                    return Err(SnapshotError::Corrupt(format!(
+                        "posting list for {value} contains invalid row {max}"
+                    )));
+                }
+            }
+            if maps.contains_key(&value) {
+                return Err(SnapshotError::Corrupt(format!(
+                    "duplicate bitmap index value {value}"
+                )));
+            }
+            total += bm.len();
+            maps.insert(value, Posting::from_base(bm));
+        }
+        if total != store.live_count() as u64 {
+            return Err(SnapshotError::Corrupt(format!(
+                "bitmap index column {col} covers {total} rows but store has {} live rows",
+                store.live_count()
+            )));
+        }
+        Ok(Self {
+            col,
+            ty,
+            maps,
+            dirty: false,
+        })
     }
 }
 

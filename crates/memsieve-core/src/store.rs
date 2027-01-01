@@ -2,8 +2,12 @@
 
 use crate::column::ColumnData;
 use crate::schema::{ColumnType, TableSchema};
+use crate::snapshot::codec::{BinReader, BinWriter};
+use crate::snapshot::SnapshotError;
 use crate::value::{RowId, Value, ValueRef};
 use roaring::RoaringBitmap;
+use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 /// Row-chunk size used to define structural-sharing boundaries (issue #15).
@@ -167,6 +171,19 @@ impl Bitset {
         Self {
             words: Arc::new((*self.words).clone()),
             bit_len: self.bit_len,
+        }
+    }
+
+    /// Raw word storage (little-endian serialization).
+    pub(crate) fn words(&self) -> &[u64] {
+        &self.words
+    }
+
+    /// Rebuilds a bitset from validated words and bit length.
+    pub(crate) fn from_parts(words: Vec<u64>, bit_len: usize) -> Self {
+        Self {
+            words: Arc::new(words),
+            bit_len,
         }
     }
 }
@@ -437,6 +454,146 @@ impl RowStore {
             free: self.free.clone(),
             live: self.live,
         }
+    }
+
+    /// Writes the row store block: row/live counts, liveness bitset, free list
+    /// and raw column chunks.
+    pub(crate) fn write_snapshot<W: Write>(
+        &self,
+        w: &mut BinWriter<W>,
+    ) -> Result<(), SnapshotError> {
+        w.u64(self.row_count() as u64)?;
+        w.u64(self.live as u64)?;
+        w.u64(self.alive.bit_len() as u64)?;
+        let words = self.alive.words();
+        w.u32(words.len() as u32)?;
+        for &word in words {
+            w.u64(word)?;
+        }
+        w.u32(self.free.len() as u32)?;
+        for &id in &self.free {
+            w.u32(id)?;
+        }
+        w.u32(self.columns.len() as u32)?;
+        for col in &self.columns {
+            col.write_snapshot(w)?;
+        }
+        Ok(())
+    }
+
+    /// Reads and validates a row store block written by [`write_snapshot`].
+    pub(crate) fn read_snapshot<R: Read>(
+        r: &mut BinReader<R>,
+        schema: Arc<TableSchema>,
+    ) -> Result<Self, SnapshotError> {
+        let table = schema.name().to_string();
+        let row_count_u64 = r.u64("row count")?;
+        if row_count_u64 > u64::from(u32::MAX) {
+            return Err(SnapshotError::Corrupt(format!(
+                "table '{table}': row count {row_count_u64} exceeds u32 row-id space"
+            )));
+        }
+        let row_count = row_count_u64 as usize;
+        let live_u64 = r.u64("live row count")?;
+        if live_u64 > row_count_u64 {
+            return Err(SnapshotError::Corrupt(format!(
+                "table '{table}': live row count {live_u64} exceeds row count {row_count_u64}"
+            )));
+        }
+        let live = live_u64 as usize;
+        let bit_len_u64 = r.u64("alive bit length")?;
+        if bit_len_u64 > row_count_u64 {
+            return Err(SnapshotError::Corrupt(format!(
+                "table '{table}': alive bitset tracks {bit_len_u64} slots but row count is {row_count_u64}"
+            )));
+        }
+        let bit_len = bit_len_u64 as usize;
+        let word_count = r.u32("alive word count")? as usize;
+        let expected_words = bit_len.div_ceil(64);
+        if word_count != expected_words {
+            return Err(SnapshotError::Corrupt(format!(
+                "table '{table}': alive bitset has {word_count} words, expected {expected_words}"
+            )));
+        }
+        if (word_count as u64).saturating_mul(8) > r.remaining() {
+            return Err(SnapshotError::Corrupt(format!(
+                "table '{table}': alive bitset data exceeds remaining snapshot bytes"
+            )));
+        }
+        let mut words = Vec::with_capacity(word_count);
+        for _ in 0..word_count {
+            words.push(r.u64("alive bitset word")?);
+        }
+        if let Some(&last) = words.last() {
+            let stray = bit_len % 64;
+            if stray != 0 && (last >> stray) != 0 {
+                return Err(SnapshotError::Corrupt(format!(
+                    "table '{table}': alive bitset has set bits beyond slot {bit_len}"
+                )));
+            }
+        }
+        let alive = Bitset::from_parts(words, bit_len);
+        if alive.count_ones() != live {
+            return Err(SnapshotError::Corrupt(format!(
+                "table '{table}': live count {live} disagrees with alive bitset {}",
+                alive.count_ones()
+            )));
+        }
+        let free_count = r.u32("free list length")? as usize;
+        if free_count + live != row_count {
+            return Err(SnapshotError::Corrupt(format!(
+                "table '{table}': free list {free_count} + live {live} != row count {row_count}"
+            )));
+        }
+        if (free_count as u64).saturating_mul(4) > r.remaining() {
+            return Err(SnapshotError::Corrupt(format!(
+                "table '{table}': free list exceeds remaining snapshot bytes"
+            )));
+        }
+        let mut free = Vec::with_capacity(free_count);
+        let mut seen = HashSet::with_capacity(free_count);
+        for _ in 0..free_count {
+            let id = r.u32("free row id")?;
+            if id as usize >= row_count {
+                return Err(SnapshotError::Corrupt(format!(
+                    "table '{table}': free row id {id} out of range (row_count {row_count})"
+                )));
+            }
+            if alive.contains(id) {
+                return Err(SnapshotError::Corrupt(format!(
+                    "table '{table}': free row id {id} is alive"
+                )));
+            }
+            if !seen.insert(id) {
+                return Err(SnapshotError::Corrupt(format!(
+                    "table '{table}': free row id {id} appears twice"
+                )));
+            }
+            free.push(id);
+        }
+        let ncols = r.u32("column count")? as usize;
+        if ncols != schema.column_count() {
+            return Err(SnapshotError::Schema(format!(
+                "table '{table}': snapshot has {ncols} columns, schema declares {}",
+                schema.column_count()
+            )));
+        }
+        let mut columns = Vec::with_capacity(ncols);
+        for def in schema.columns() {
+            let ctx = format!("table '{table}' column '{}'", def.name);
+            columns.push(ColumnData::read_snapshot(r, def.ty, row_count, &ctx)?);
+        }
+        let store = Self {
+            schema,
+            columns,
+            alive,
+            free,
+            live,
+        };
+        store
+            .check_invariants()
+            .map_err(|m| SnapshotError::Corrupt(format!("table '{table}': {m}")))?;
+        Ok(store)
     }
 
     /// Verifies internal consistency; returns a description of the first

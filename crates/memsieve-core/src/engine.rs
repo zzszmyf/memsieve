@@ -118,6 +118,19 @@ impl Catalog {
         }
     }
 
+    /// Builds a catalog from already-validated parts (used by snapshot load).
+    pub(crate) fn from_parts(
+        generation: u64,
+        tables: BTreeMap<String, Arc<TableSnapshot>>,
+        dictionary: Arc<Dictionary>,
+    ) -> Self {
+        Self {
+            generation,
+            tables,
+            dictionary,
+        }
+    }
+
     /// Monotonic catalog generation. Every published mutation increments it
     /// by exactly one.
     pub fn generation(&self) -> u64 {
@@ -292,10 +305,16 @@ impl Default for Engine {
 impl Engine {
     /// Creates an empty engine at generation 0.
     pub fn new() -> Self {
-        let initial = Arc::new(Catalog::new());
-        let registry = vec![Arc::downgrade(&initial)];
+        Self::from_catalog(Arc::new(Catalog::new()))
+    }
+
+    /// Wraps an already-constructed catalog as the initial published snapshot
+    /// of a fresh engine (used by binary snapshot load). `applied_batches`
+    /// starts at zero because no batches were applied to this process.
+    pub(crate) fn from_catalog(catalog: Arc<Catalog>) -> Self {
+        let registry = vec![Arc::downgrade(&catalog)];
         Self {
-            catalog: ArcSwap::new(initial),
+            catalog: ArcSwap::new(catalog),
             writer: Mutex::new(()),
             published: Mutex::new(registry),
             applied_batches: AtomicU64::new(0),

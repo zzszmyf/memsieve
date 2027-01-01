@@ -2,12 +2,15 @@
 
 use super::{mix_hash, shard_bits_for, IndexError};
 use crate::schema::ColumnType;
+use crate::snapshot::codec::{self, BinReader, BinWriter};
+use crate::snapshot::SnapshotError;
 use crate::store::RowStore;
 use crate::value::{RowId, Value};
 use hashbrown::HashMap;
 use std::borrow::Borrow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 const INLINE_CAP: usize = 32;
@@ -155,6 +158,13 @@ impl ShardMap {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
+            heap_key_bytes: 0,
+        }
+    }
+
+    fn with_capacity(entries: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity_and_hasher(entries, Default::default()),
             heap_key_bytes: 0,
         }
     }
@@ -611,6 +621,169 @@ impl PrimaryIndex {
         }
     }
 
+    /// Writes the shard layout and every `(encoded key, RowId)` entry.
+    pub(crate) fn write_snapshot<W: Write>(
+        &self,
+        w: &mut BinWriter<W>,
+    ) -> Result<(), SnapshotError> {
+        w.u32(self.key_types.len() as u32)?;
+        for &ty in &self.key_types {
+            w.u8(codec::type_tag(ty))?;
+        }
+        w.u32(self.width as u32)?;
+        w.u32(self.shard_bits)?;
+        w.u64(self.len as u64)?;
+        let shard_count = 1usize << self.shard_bits;
+        w.u32(shard_count as u32)?;
+        for shard in self.shards.iter() {
+            match shard {
+                None => w.u8(0)?,
+                Some(map) => {
+                    w.u8(1)?;
+                    w.u64(map.map.len() as u64)?;
+                    for (key, &row) in &map.map {
+                        let bytes = key.as_slice();
+                        w.u32(bytes.len() as u32)?;
+                        w.bytes(bytes)?;
+                        w.u32(row)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a primary index written by [`write_snapshot`](Self::write_snapshot),
+    /// pre-sizing each shard map to its stored entry count and verifying that
+    /// keys/types/shards/rows agree with the restored store.
+    pub(crate) fn read_snapshot<R: Read>(
+        r: &mut BinReader<R>,
+        key_types: Vec<ColumnType>,
+        store: &RowStore,
+    ) -> Result<Self, SnapshotError> {
+        let ntypes = r.u32("primary key type count")? as usize;
+        if ntypes != key_types.len() {
+            return Err(SnapshotError::Schema(format!(
+                "primary key has {ntypes} columns in snapshot, schema has {}",
+                key_types.len()
+            )));
+        }
+        for &expected in &key_types {
+            let tag = r.u8("primary key type")?;
+            let got = codec::type_from_tag(tag).ok_or_else(|| {
+                SnapshotError::Corrupt(format!("unknown primary key type tag {tag}"))
+            })?;
+            if got != expected {
+                return Err(SnapshotError::Schema(format!(
+                    "primary key type mismatch: snapshot has {got}, schema has {expected}"
+                )));
+            }
+        }
+        let width = r.u32("primary key width")? as usize;
+        let expected_width: usize = key_types.iter().map(|t| t.encoded_width()).sum();
+        if width != expected_width {
+            return Err(SnapshotError::Schema(format!(
+                "primary key width mismatch: snapshot has {width}, schema has {expected_width}"
+            )));
+        }
+        let shard_bits = r.u32("primary shard bits")?;
+        let len_u64 = r.u64("primary entry count")?;
+        if len_u64 > u64::from(u32::MAX) {
+            return Err(SnapshotError::Corrupt(format!(
+                "primary index entry count {len_u64} exceeds row-id space"
+            )));
+        }
+        let len = len_u64 as usize;
+        if len != store.live_count() {
+            return Err(SnapshotError::Corrupt(format!(
+                "primary index has {len} entries but store has {} live rows",
+                store.live_count()
+            )));
+        }
+        let shard_count = r.u32("primary shard count")? as usize;
+        if shard_bits > 24
+            || shard_count != 1usize << shard_bits
+            || shard_count as u64 > r.remaining()
+            || shard_count > (len.max(1).next_power_of_two().saturating_mul(2)).max(64)
+        {
+            return Err(SnapshotError::Corrupt(format!(
+                "invalid primary shard layout: shard_bits={shard_bits}, shard_count={shard_count}"
+            )));
+        }
+        let mask = shard_count - 1;
+        let mut shards: Vec<Option<Arc<ShardMap>>> = Vec::with_capacity(shard_count);
+        let mut total = 0usize;
+        for shard_idx in 0..shard_count {
+            match r.u8("primary shard presence")? {
+                0 => shards.push(None),
+                1 => {
+                    let entry_u64 = r.u64("primary shard entry count")?;
+                    if entry_u64 > u64::from(u32::MAX) {
+                        return Err(SnapshotError::Corrupt(format!(
+                            "primary shard {shard_idx} entry count {entry_u64} out of range"
+                        )));
+                    }
+                    let entry_count = entry_u64 as usize;
+                    let min_bytes = entry_count.saturating_mul(width + 8) as u64;
+                    if min_bytes > r.remaining() {
+                        return Err(SnapshotError::Corrupt(format!(
+                            "primary shard {shard_idx} entry count {entry_count} exceeds remaining snapshot bytes"
+                        )));
+                    }
+                    let mut map = ShardMap::with_capacity(entry_count);
+                    for _ in 0..entry_count {
+                        let key_len = r.u32("primary key length")? as usize;
+                        if key_len != width {
+                            return Err(SnapshotError::Corrupt(format!(
+                                "primary key length {key_len} does not match key width {width}"
+                            )));
+                        }
+                        let key_bytes = r.bytes(key_len, "primary key bytes")?;
+                        let row = r.u32("primary key row id")?;
+                        if row as usize >= store.row_count() || !store.is_alive(row) {
+                            return Err(SnapshotError::Corrupt(format!(
+                                "primary index entry points at non-live row {row}"
+                            )));
+                        }
+                        let expected_shard = (mix_hash(&key_bytes) as usize) & mask;
+                        if expected_shard != shard_idx {
+                            return Err(SnapshotError::Corrupt(format!(
+                                "primary key entry stored in shard {shard_idx}, expected shard {expected_shard}"
+                            )));
+                        }
+                        if map
+                            .insert(EncodedKey::from_slice(&key_bytes), row)
+                            .is_some()
+                        {
+                            return Err(SnapshotError::Corrupt(
+                                "duplicate primary key entry in snapshot".into(),
+                            ));
+                        }
+                    }
+                    total += entry_count;
+                    shards.push(Some(Arc::new(map)));
+                }
+                other => {
+                    return Err(SnapshotError::Corrupt(format!(
+                        "invalid primary shard presence byte {other}"
+                    )))
+                }
+            }
+        }
+        if total != len {
+            return Err(SnapshotError::Corrupt(format!(
+                "primary index shard entries {total} disagree with entry count {len}"
+            )));
+        }
+        Ok(Self {
+            key_types,
+            width,
+            shard_bits,
+            shards: Arc::new(shards),
+            len,
+        })
+    }
+
     #[cfg(test)]
     fn inject_raw(&mut self, bytes: &[u8], row: RowId) {
         let key = EncodedKey::from_slice(bytes);
@@ -829,6 +1002,71 @@ mod tests {
             fresh.check_invariants(&store, schema.primary_key_columns()).map_err(proptest::test_runner::TestCaseError::fail)?;
         }
     }
+
+    #[test]
+    fn snapshot_round_trip_restores_shard_memory_accounting() {
+        use crate::snapshot::codec::{BinReader, BinWriter};
+        let schema = Arc::new(
+            TableSchema::builder("t")
+                .columns([
+                    ("a", ColumnType::U64),
+                    ("b", ColumnType::U64),
+                    ("c", ColumnType::U64),
+                    ("d", ColumnType::U64),
+                    ("e", ColumnType::U64),
+                ])
+                .primary_key(["a"])
+                .build()
+                .unwrap(),
+        );
+        let mut store = RowStore::new(Arc::clone(&schema));
+        let key_types = vec![
+            ColumnType::U64,
+            ColumnType::U64,
+            ColumnType::U64,
+            ColumnType::U64,
+            ColumnType::U64,
+        ];
+        let mut idx = PrimaryIndex::new(key_types.clone());
+        let mut keys = Vec::new();
+        for i in 0..200u64 {
+            let base = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let key = vec![
+                Value::U64(base),
+                Value::U64(base.wrapping_add(1)),
+                Value::U64(base.wrapping_add(2)),
+                Value::U64(base.wrapping_add(3)),
+                Value::U64(base.wrapping_add(4)),
+            ];
+            let row = store.insert_row(&key).unwrap();
+            idx.insert(&key, row).unwrap();
+            keys.push(key);
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut w = BinWriter::new(&mut bytes);
+            idx.write_snapshot(&mut w).unwrap();
+        }
+        let mut r = BinReader::new(&bytes[..], bytes.len() as u64);
+        let mut loaded = PrimaryIndex::read_snapshot(&mut r, key_types, &store).unwrap();
+        assert_eq!(loaded.len(), 200);
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(loaded.get(key).unwrap(), Some(i as RowId));
+        }
+        // 5 x u64 composite keys (40 bytes) spill to the heap; the cached
+        // ShardMap::heap_key_bytes field must reflect them after load.
+        let heap_bytes = |idx: &PrimaryIndex| -> usize {
+            idx.shards.iter().flatten().map(|m| m.heap_key_bytes).sum()
+        };
+        assert_eq!(heap_bytes(&loaded), 200 * 40);
+        let before = loaded.memory_usage();
+        loaded.erase(&keys[0]).unwrap();
+        let after = loaded.memory_usage();
+        assert_eq!(heap_bytes(&loaded), 199 * 40);
+        assert!(before > after);
+        assert_eq!(loaded.len(), 199);
+    }
+
     #[test]
     fn shard_memory_tracks_heap_keys_and_sharing() {
         let mut idx = PrimaryIndex::new(vec![

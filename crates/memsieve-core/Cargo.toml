@@ -8,6 +8,7 @@ description = "In-memory table engine: columnar storage, bitmap indexes, filters
 
 [dependencies]
 arc-swap = "1"
+crc32fast = "1"
 hashbrown = "0.17"
 roaring = "0.12"
 serde = { version = "1", features = ["derive"] }

@@ -15,6 +15,7 @@ pub mod loader;
 pub mod oracle;
 pub mod query;
 pub mod schema;
+pub mod snapshot;
 pub mod store;
 pub mod table;
 pub mod value;
@@ -23,6 +24,7 @@ pub use engine::{
     Catalog, Engine, EngineError, EngineStats, GcStats, LoadEngineError, Snapshot, TableSnapshot,
 };
 pub use schema::{ClusterKey, ColumnType, SchemaError, TableSchema, TableSchemaBuilder};
+pub use snapshot::{SnapshotError, SnapshotInfo};
 
 /// Engine version reported by FFI and `/metrics`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
