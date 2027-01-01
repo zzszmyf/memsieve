@@ -1,0 +1,3 @@
+{"id":1,"active":true,"budget":1000,"name":"spring"}
+{"id":2,"active":true,"budget":2000,"name":"summer"}
+{"id":3,"active":false,"budget":500,"name":"winter"}

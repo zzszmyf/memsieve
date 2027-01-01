@@ -1,0 +1,15 @@
+{
+  "table": "items",
+  "filters": [
+    {"col": "status", "op": "eq", "value": 2}
+  ],
+  "join": {
+    "table": "campaigns",
+    "on": {"items.campaign_id": "campaigns.id"},
+    "kind": "left",
+    "filters": [{"col": "active", "op": "eq", "value": true}]
+  },
+  "select": ["items.id", "campaigns.name", "items.tag"],
+  "format": "rows",
+  "limit": 10
+}

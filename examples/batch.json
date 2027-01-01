@@ -1,0 +1,6 @@
+{
+  "ops": [
+    {"op": "upsert", "row": {"id": 7, "campaign_id": 2, "status": 2, "region": 20, "bid": 700, "tag": "sports", "score": 0.4}},
+    {"op": "delete", "key": 3}
+  ]
+}

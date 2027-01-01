@@ -1,15 +1,16 @@
 # memsieve API reference (C ABI, Go binding, HTTP service)
 
-This document covers the Milestone M5 surfaces:
+This document covers the serving surfaces of v0.1.0:
 
 - the C ABI exported by `crates/memsieve-ffi` (`memsieve.h`),
 - the Go cgo wrapper `go/internal/msffi`,
 - the HTTP/JSON service `go/cmd/memsieve-server`,
+- wire formats for schema, query, explain, batch and stats JSON,
 - request limits, timeouts, error envelopes and Prometheus metrics.
 
-The core JSON wire formats for schemas, queries and explain output are owned by
-`crates/memsieve-core/API.md`; they are summarized below with the batch/stats
-formats added by the FFI and Go layers.
+The core JSON wire formats are owned by `crates/memsieve-core/API.md`; this
+document reflects the implementation and extends it with the batch/stats
+formats and the FFI/Go layers.
 
 ## 1. Build and link prerequisites
 
@@ -55,12 +56,17 @@ CGO_LDFLAGS="-L/path/to/lib /path/to/lib/libmemsieve_ffi.a" \
 If the shared library is used directly (outside Go), set `DYLD_LIBRARY_PATH`
 (macOS) or `LD_LIBRARY_PATH` (Linux) to `dist/lib`. The release profile uses
 `strip = "none"` to avoid a macOS linker bug ("mis-aligned LINKEDIT string
-pool") that otherwise breaks linking consumers against the dylib.
+pool") that otherwise breaks linking consumers against the dylib, and
+`lto = "thin"`, `codegen-units = 1`.
 
-The FFI release profile also sets `panic = "unwind"` because every C entry
-point wraps its body in `catch_unwind`; a panic is reported as
-`MS_ERR_PANIC` instead of unwinding into C/Go. The Rust core validates all
-user input and does not rely on panics for error handling.
+The FFI release profile sets `panic = "unwind"` because every C entry point
+wraps its body in `catch_unwind`; a panic is reported as `MS_ERR_PANIC` instead
+of unwinding into C/Go. The Rust core validates all user input and does not
+rely on panics for error handling.
+
+`scripts/build-ffi.sh` can cross-compile `x86_64-unknown-linux-gnu` from macOS
+when `zig` + `cargo-zigbuild` are installed (see the script header for the
+Docker fallback).
 
 ## 2. C ABI (`memsieve.h`)
 
@@ -80,56 +86,96 @@ void         ms_string_free(char *ptr);
 const char  *ms_version(void);
 ```
 
+### Function semantics
+
+- `ms_engine_new(schema_json)` — creates an engine. `schema_json` is either
+  one table schema JSON object (created immediately) or `""` / whitespace for
+  an empty engine. `NULL` returns `NULL` with `MS_ERR_INVALID_ARG`; malformed
+  or invalid schema JSON returns `NULL` with `MS_ERR_SCHEMA`; non-UTF-8 input
+  returns `MS_ERR_UTF8`. On success returns a heap handle at generation 0 (or
+  1 if a table was created).
+- `ms_engine_free(engine)` — destroys the handle. `NULL` is a no-op. Must not
+  run concurrently with any other call on the same handle.
+- `ms_table_create(engine, table_json)` — parses one schema JSON object and
+  publishes an empty table at `generation + 1`. Duplicate table name returns
+  `MS_ERR_TABLE_EXISTS`.
+- `ms_load_ndjson(engine, table, path)` — loads an NDJSON file into an
+  existing table. `table`/`path` must be non-empty UTF-8 (`MS_ERR_INVALID_ARG`
+  for null/empty), unknown table is `MS_ERR_TABLE_NOT_FOUND`, I/O failures are
+  `MS_ERR_IO`, malformed lines/unknown columns/missing columns/duplicate keys
+  are `MS_ERR_LOAD` (message includes the 1-based line number). On success the
+  table and extended `Tag32` dictionary are published atomically at
+  `generation + 1`; on error the published catalog, dictionary and generation
+  are unchanged (all-or-nothing, even though the low-level loader is
+  streaming).
+- `ms_apply_batch(engine, table, batch_json)` — parses and applies a batch
+  (§5). Empty table name is `MS_ERR_INVALID_ARG`; unknown table is
+  `MS_ERR_TABLE_NOT_FOUND`; malformed batch JSON or any per-op validation
+  error is `MS_ERR_BATCH`. The whole batch is parsed and validated against the
+  table schema and dictionary before applying; on success a new catalog at
+  `generation + 1` is published; on any error the published snapshot and
+  generation are unchanged.
+- `ms_query_json(engine, req_json)` — parses and executes a query (§4) against
+  a lock-free snapshot of the current catalog. Empty/whitespace `req_json` is
+  `MS_ERR_QUERY`; `NULL` is `MS_ERR_INVALID_ARG`; unknown local or join table
+  is `MS_ERR_TABLE_NOT_FOUND`; all other parse/plan/execution errors are
+  `MS_ERR_QUERY`. On success returns a heap JSON string owned by the caller.
+- `ms_stats_json(engine)` — returns the engine stats JSON (§6) as a heap
+  string.
+- `ms_last_error()` / `ms_last_error_code()` — return the calling thread's
+  last error message and code (`MS_OK` when none is set; message is `""` when
+  none is set).
+- `ms_string_free(ptr)` — frees a string returned by `ms_query_json` or
+  `ms_stats_json`. `NULL` is a no-op. Passing anything else or double-freeing
+  is undefined behaviour.
+- `ms_version()` — returns a static NUL-terminated version string (`0.1.0`).
+
 ### Error codes (`ms_error_code`)
 
 | code | value | meaning |
 |---|---|---|
 | `MS_OK` | 0 | success |
-| `MS_ERR_INVALID_ARG` | 1 | null pointer or empty/non-allowed argument |
+| `MS_ERR_INVALID_ARG` | 1 | null pointer, or an empty/non-allowed argument |
 | `MS_ERR_UTF8` | 2 | input string is not valid UTF-8 |
 | `MS_ERR_SCHEMA` | 3 | malformed or invalid schema JSON |
-| `MS_ERR_QUERY` | 4 | malformed or invalid query JSON / plan error |
+| `MS_ERR_QUERY` | 4 | malformed or invalid query JSON / plan or execution error |
 | `MS_ERR_TABLE_EXISTS` | 5 | duplicate table |
-| `MS_ERR_TABLE_NOT_FOUND` | 6 | unknown table |
-| `MS_ERR_BATCH` | 7 | malformed batch or rejected operation |
-| `MS_ERR_LOAD` | 8 | NDJSON line failed to parse/validate |
+| `MS_ERR_TABLE_NOT_FOUND` | 6 | unknown table (including query/join target) |
+| `MS_ERR_BATCH` | 7 | malformed batch JSON or rejected operation |
+| `MS_ERR_LOAD` | 8 | NDJSON line failed to parse or validate |
 | `MS_ERR_IO` | 9 | NDJSON file I/O error |
 | `MS_ERR_PANIC` | 10 | panic caught at the FFI boundary |
-| `MS_ERR_INTERNAL` | 11 | internal error (e.g. NUL in result string) |
+| `MS_ERR_INTERNAL` | 11 | internal error (e.g. NUL in a result string or serialization failure) |
 
 Functions that return `int` return `MS_OK` on success. Functions that return
-`char *` return a heap-allocated string on success and `NULL` on failure.
+`char *` return a heap-allocated string on success and `NULL` on failure, with
+the code set in the thread-local last-error slot.
 
 ### Ownership and threading rules
 
 - Every non-null `char *` returned by `ms_query_json` / `ms_stats_json` is
-  owned by the caller and must be released with `ms_string_free`. Passing
-  `NULL` to `ms_string_free` is a no-op.
+  owned by the caller and must be released with `ms_string_free`. It may be
+  freed on any thread; it is not in thread-local storage.
 - `ms_last_error()` returns a borrowed pointer to the calling thread's last
-  error message (valid until the next `ms_*` call on the same thread that sets
-  or clears the error). `ms_last_error_code()` returns the matching code
-  (`MS_OK` when no error is set). Both are cleared on entry to successful API
-  calls.
-- `ms_engine_new` accepts a table schema JSON object, or `""` for an empty
-  engine. `NULL` is `MS_ERR_INVALID_ARG`; invalid schema returns `NULL` and
-  sets `MS_ERR_SCHEMA`.
+  error message, valid until the next `ms_*` call on the same thread that sets
+  or clears the error. `ms_last_error_code()` returns the matching code
+  (`MS_OK` when no error is set). The thread-local slot is cleared on entry to
+  `ms_engine_new`, `ms_table_create`, `ms_load_ndjson`, `ms_apply_batch`,
+  `ms_query_json` and `ms_stats_json`; it is not changed by `ms_string_free`,
+  `ms_engine_free`, `ms_version`, `ms_last_error` or `ms_last_error_code`.
+  Because it is thread-local, read it on the same thread as the failed call
+  (the Go wrapper copies the message inside the same C helper call).
 - `ms_engine_free(NULL)` is a no-op; `ms_engine_free` must not run concurrently
   with other calls on the same handle.
 - All other functions are thread-safe with respect to a live handle: queries
-  take lock-free snapshots and writers are serialized inside the engine. Each
-  thread has its own last-error slot, so always read it on the same thread
-  (the Go wrapper does this inside a single C helper call).
+  take lock-free snapshots and writers are serialized inside the engine.
 - All pointer arguments are null-checked and string arguments validated as
-  UTF-8.
-- `ms_load_ndjson` loads into an existing table all-or-nothing: on success the
-  table and extended `Tag32` dictionary are published at `generation + 1`; on
-  error the published catalog/generation is unchanged.
-- `ms_apply_batch` parses the batch using the table schema and the current
-  engine dictionary (see §4); errors leave the published snapshot unchanged.
+  UTF-8. Errors are reported through the return value plus the last-error
+  slot; no panic unwinds across the boundary.
 
 ## 3. Schema JSON
 
-Same format as `crates/memsieve-core/API.md`:
+Format (same as `crates/memsieve-core/API.md`):
 
 ```json
 {
@@ -149,12 +195,31 @@ Same format as `crates/memsieve-core/API.md`:
 }
 ```
 
-Column types: `u32`, `u64`, `i64`, `f64`, `bool`, `tag32` (case-insensitive).
-`primary_key` accepts a string or array. `cluster_keys` and `bitmap_columns`
-default to empty. `Tag32` strings are interned into the engine dictionary by
-NDJSON loads; batch upserts must reference existing strings or numeric ids.
+- Column types: `u32`, `u64`, `i64`, `f64`, `bool`, `tag32`. Deserialization
+  accepts lowercase and the PascalCase alias (`U32`, `U64`, `I64`, `F64`,
+  `Bool`, `Tag32`).
+- `columns`: required, non-empty; names non-empty and unique.
+- `primary_key`: required, exactly one declaration; accepts a string (`"id"`)
+  or an array; columns non-empty, unique and existing.
+- `cluster_keys`: optional (default empty); each entry has
+  `hash_columns`, `cluster_columns` (both default empty, not both empty),
+  optional `reversed` (default false); column names must exist and not repeat
+  within one key; identical declarations are rejected.
+- `bitmap_columns`: optional (default empty); explicit, no inference; duplicate
+  or unknown columns rejected.
+- All types are allowed in keys/clusters/bitmaps. `f64` uses total order
+  (`-0.0 != +0.0`, all NaN equal).
+- `Tag32` strings are interned into the engine-wide append-only dictionary by
+  NDJSON loads; dictionary ids start at 0 and never change. Query literals and
+  batch values may use existing strings or numeric ids; unknown strings are
+  errors. Batch upserts cannot intern new strings.
+- The Go HTTP layer additionally enforces identifier rules on table and column
+  names: 1–128 bytes, starting with `[A-Za-z_]`, continuing with letters,
+  digits, `_` or `-`. Schema JSON has no other unknown-field rejection in the
+  core (extra fields are ignored); the server validates names before creating
+  the table.
 
-## 4. Query JSON (`ms_query_json`, `POST /v1/query`)
+## 4. Query JSON (`ms_query_json`, `go/internal/msffi.QueryRequest`, `POST /v1/query`)
 
 Request (see core API.md for full predicate/join semantics):
 
@@ -162,14 +227,14 @@ Request (see core API.md for full predicate/join semantics):
 {
   "table": "items",
   "filters": [
-    {"col": "status", "op": "eq", "value": 1},
+    {"col": "status", "op": "eq", "value": 2},
     {"col": "tag", "op": "in", "value": ["sports", "news"]},
     {"col": "bid", "op": "range", "value": [100, 500], "include_lo": true, "include_hi": true}
   ],
   "join": {
     "table": "campaigns",
     "on": {"items.campaign_id": "campaigns.id"},
-    "kind": "inner",
+    "kind": "left",
     "filters": [{"col": "active", "op": "eq", "value": true}]
   },
   "select": ["items.id", "items.bid", "campaigns.name"],
@@ -180,39 +245,124 @@ Request (see core API.md for full predicate/join semantics):
 }
 ```
 
-- `filters[].op`: `eq`, `neq`, `in`, `range`.
+- `table` (required): local table name.
+- `filters` (optional, default `[]`): AND-ed predicates.
+  - `col`: a column name string, or an array of column names for composite
+    key equality.
+  - `op`: `eq`, `neq`, `in`, `range`.
+  - `eq`: non-null scalar value for a single-column predicate, or an array of
+    values matching `col` length for composite equality
+    (`{"col": ["campaign_id", "status"], "op": "eq", "value": [1, 2]}`);
+    composite columns may be listed in any order. Composite equality uses the
+    primary hash index when it covers the primary key, the cluster index when
+    it covers a cluster key's hash columns, otherwise it is residual.
+  - `neq`: single column, non-null scalar value; always residual.
+  - `in`: single column, array value (possibly empty — matches nothing).
+  - `range`: single column, `"value": [lo, hi]` where either bound may be
+    `null` (or `"value": null` for both unbounded); defaults
+    `include_lo = include_hi = true`.
+  - `Tag32` literals are strings resolved against the dictionary, or numeric
+    ids. Unknown tag strings are errors. Null literal values are rejected for
+    `eq`/`neq`.
+- `join` (optional): `table` (remote table), `on` (map local column reference
+  -> remote column reference, non-empty), `kind` (`inner` default or `left`),
+  `filters` (remote predicates, AND-ed, applied to matched remote rows).
+  `on` must cover exactly the remote primary key columns (one entry per PK
+  column, using qualified or unqualified names); local/remote key column types
+  must match. The join probes the remote primary hash index per surviving local
+  row. `left` keeps local rows with no matched/passing remote row and projects
+  remote columns as JSON `null`.
+- `select` (optional, default `[]`): qualified (`table.col`) or unqualified
+  (local) column references. Keys in row objects are the exact `select`
+  strings. Each reference must resolve to a column of the local table or of
+  `join.table`.
+- `limit` (optional): non-negative maximum number of output rows; omitted/null
+  means unbounded in the core. The HTTP layer caps it at `--max-limit` (default
+  1000) and rejects larger values with `400 limit_exceeded`; negative values
+  are rejected (`400 invalid_limit` in HTTP; negative JSON fails core
+  deserialization into `usize`). `limit: 0` returns an empty result without
+  scanning.
+- `offset` (optional, default 0): rows skipped after filtering/joining. JSON
+  negative offsets fail deserialization in the core (`MS_ERR_QUERY`); HTTP
+  validation rejects them with `400 invalid_query`.
+- `explain` (optional, default false): include the plan explanation (§4.2).
 - `format`: `"ids"` (default fast path) or `"rows"` (objects keyed by the
-  exact `select` expressions). The HTTP/Go layer additionally accepts
-  `"arrays"`, which executes with `"rows"` and returns each row as an array of
-  values in `select` order (requires a non-empty `select`; missing left-join
-  values are JSON `null`).
-- `limit` is capped by the server (`--max-limit`, default 1000); `offset >= 0`.
-- `explain: true` adds the core `explain` object passthrough.
+  exact `select` entries). The HTTP/Go layer additionally accepts `"arrays"`,
+  which executes with `"rows"` and reshapes each row into an array of values in
+  `select` order; it requires a non-empty `select`. Missing left-join remote
+  values are JSON `null`.
 
-Response (`ms_query_json`, `format: "rows"`):
+### 4.1 Response (`ms_query_json`)
 
 ```json
 {
-  "ids": [1, 2],
+  "ids": [0, 1, 2],
   "rows": [
-    {"items.id": 1, "items.bid": 100, "campaigns.name": "camp-10"},
-    {"items.id": 2, "items.bid": 200, "campaigns.name": null}
+    {"items.id": 1, "items.bid": 100, "campaigns.name": "spring"},
+    {"items.id": 2, "items.bid": 200, "campaigns.name": "summer"}
   ],
   "explain": {"table": "items", "driver": {"...": "..."}}
 }
 ```
 
-`ids` are matching local `RowId`s after offset/limit sorted ascending. `rows`
-is present only for format `rows`/`arrays` (even when empty). `explain` is
-present only when requested.
+- `ids`: matching local `RowId`s after `offset`/`limit`, sorted ascending.
+  Row ids are internal dense slot ids (0-based), not primary-key values; after
+  deletes they can contain holes and recycled ids.
+- `rows`: present only for `format: "rows"` (present even when empty); absent
+  for `"ids"`. Values are JSON by column type; `Tag32` ids resolve to strings
+  through the dictionary (numeric id if unknown); non-finite `f64` (`NaN`,
+  `±Infinity`) serializes as `null`.
+- `explain`: present only when `explain: true`.
 
-HTTP `format: "arrays"` response:
+HTTP `format: "arrays"` response shape:
 
 ```json
-{"ids":[1,2],"rows":[[1,100,"camp-10"],[2,200,null]]}
+{"ids":[0,1,2],"rows":[[1,100,"spring"],[2,200,"summer"]]}
 ```
 
-## 5. Batch JSON (`ms_apply_batch`, `POST /v1/tables/{table}/rows`)
+`explain` is included in the arrays response when requested.
+
+### 4.2 Explain JSON (`Explain`)
+
+```json
+{
+  "table": "items",
+  "driver": {"pred": "status = 2", "index": "bitmap", "est_cardinality": 5},
+  "predicates": [
+    {"pred": "status = 2", "index": "bitmap", "est_cardinality": 5},
+    {"pred": "bid >= 100 AND bid <= 500", "index": null, "est_cardinality": 6}
+  ],
+  "final_estimate": 5,
+  "join": {
+    "table": "campaigns",
+    "kind": "left",
+    "on": ["items.campaign_id = campaigns.id"],
+    "filters": ["active = true"],
+    "key_types_match": true
+  }
+}
+```
+
+- `driver`: the indexed predicate with the smallest estimate (earliest filter
+  on ties), or `null` when no predicate uses an index (e.g. empty filters or
+  only residual predicates).
+- `predicates`: in original filter order; `index` is one of `bitmap`,
+  `primary_hash`, `cluster`, or `null` for residual; `est_cardinality` is the
+  per-predicate estimate (exact posting cardinality for bitmap `eq`/`range`,
+  sum of distinct-value posting lengths capped at live rows for bitmap `in`,
+  group size for cluster hash-key equality, 1 for primary key, live row count
+  for residual/`neq`).
+- `final_estimate`: driver estimate, or live row count when no predicate is
+  indexed.
+- `join`: `null` when no join; otherwise `table`, `kind` (`inner`/`left`),
+  `on` equality descriptions, `filters` remote predicate descriptions, and
+  `key_types_match` (always `true` after validation).
+- Predicate descriptions are canonical strings (`col = value`,
+  `col != value`, `col IN [v1, v2]`, `col >= lo AND col <= hi`, composite
+  `(a = 1, b = 2)`); `Tag32` literals are rendered as `tag#<id>` in explain
+  output.
+
+## 5. Batch JSON (`ms_apply_batch`, `go/internal/msffi.Batch`, `POST /v1/tables/{table}/rows`)
 
 ```json
 {
@@ -226,50 +376,71 @@ HTTP `format: "arrays"` response:
 }
 ```
 
-- `upsert`: requires `row` (alias `values`). Either an object containing every
-  column (unknown/missing columns rejected) or an array of values in schema
-  column order.
-- `delete`: requires `key`. For composite primary keys use an array in
-  primary-key order or an object keyed by primary-key columns. For a
-  single-column primary key a scalar (`3`) is also accepted.
+- `ops`: required array (an empty array is valid and publishes a new
+  generation).
+- `upsert`: requires `row` (C ABI also accepts alias `values`; the Go `BatchOp`
+  struct and HTTP strict decoder do **not** accept `values`, returning
+  `400 invalid_json`). Either an object containing every column
+  (unknown/missing columns rejected) or an array of values in schema column
+  order. `upsert` must not include `key`.
+- `delete`: requires `key`; must not include `row`. For composite primary keys
+  use an array in primary-key order or an object keyed by exactly the
+  primary-key columns. For a single-column primary key a scalar (`3`) is also
+  accepted.
 - Operations apply in order with last-wins semantics for duplicate keys;
-  deleting a missing key is a no-op. On a validation/apply error the published
-  snapshot and generation are unchanged (all-or-nothing on the `Engine`).
-- `Tag32` strings must already exist in the engine dictionary (e.g. loaded
-  from NDJSON); numeric ids are accepted as-is.
+  deleting a missing key is a no-op and is not counted in core `ApplyStats`.
+  The FFI parses the entire batch before applying; on any validation or apply
+  error the published snapshot and generation are unchanged (all-or-nothing
+  on `Engine`). `Tag32` strings must already exist in the engine dictionary
+  (e.g. loaded from NDJSON); numeric ids are accepted as-is.
+- Unknown fields in op objects are rejected (`MS_ERR_BATCH` in C ABI,
+  `400 invalid_json` in HTTP because Go's decoder disallows unknown fields).
 - Success returns `MS_OK` (C) / `200` (HTTP) and publishes `generation + 1`.
-  HTTP response: `{"table":"items","applied":5,"generation":6}`.
+  HTTP response: `{"table":"items","applied":2,"generation":5}` where
+  `applied` is the number of operations accepted (`len(ops)`), not the number
+  of rows actually inserted/updated/deleted.
 
 ## 6. Stats JSON (`ms_stats_json`, `GET /v1/tables/{table}/stats`)
 
-`ms_stats_json` returns the core `EngineStats` object:
+`ms_stats_json` returns the core `EngineStats` object (engine-wide):
 
 ```json
 {
   "generation": 5,
   "tables": 2,
   "table_names": ["campaigns", "items"],
-  "table_live_rows": {"campaigns": 1, "items": 3},
-  "memory_usage": 123456,
-  "unique_memory_usage": 100000,
-  "shared_memory_usage": 23456,
+  "table_live_rows": {"campaigns": 3, "items": 6},
+  "memory_usage": 5116,
+  "unique_memory_usage": 5116,
+  "shared_memory_usage": 0,
   "live_snapshots": 1,
   "stale_snapshots": 0,
   "applied_batches": 1
 }
 ```
 
-`GET /v1/tables/{table}/stats` returns per-table stats plus index metadata
-recorded when the table schema was created through the server/schema file:
+- `table_names` sorted; `table_live_rows` maps table name to live row count.
+- `memory_usage` counts shared chunks in full; `unique_memory_usage` counts
+  bytes exclusively owned by the current snapshot; `shared_memory_usage` is
+  their difference. Values converge (`shared_memory_usage == 0`) after stale
+  readers drop. All memory fields are engine-wide, not per table.
+- `live_snapshots` counts published catalogs still alive (current + pinned by
+  readers); `stale_snapshots = live_snapshots - 1`; `applied_batches` counts
+  successful `apply_batch` publications (NDJSON loads/table creation do not
+  increment it).
+
+`GET /v1/tables/{table}/stats` returns per-table row count plus index metadata
+recorded when the table schema was created through the server/schema file, and
+the engine-wide stats fields:
 
 ```json
 {
   "table": "items",
-  "rows": 3,
+  "rows": 6,
   "generation": 5,
-  "memory_usage": 123456,
-  "unique_memory_usage": 100000,
-  "shared_memory_usage": 23456,
+  "memory_usage": 5116,
+  "unique_memory_usage": 5116,
+  "shared_memory_usage": 0,
   "live_snapshots": 1,
   "stale_snapshots": 0,
   "applied_batches": 1,
@@ -278,18 +449,60 @@ recorded when the table schema was created through the server/schema file:
     "cluster": [
       {"hash_columns": ["campaign_id"], "cluster_columns": ["bid"], "reversed": false}
     ],
-    "bitmap": ["status", "tag"]
+    "bitmap": ["status", "region", "tag"]
   }
 }
 ```
 
-## 7. HTTP service
+Unknown table returns `404 table_not_found`. `indexes` is omitted if the
+server has no recorded schema metadata for the table (tables created through
+`POST /v1/tables` or `--schema-file` always have it).
 
-### Endpoints
+## 7. Go binding (`go/internal/msffi`)
+
+Import path `github.com/zzszmyf/memsieve/internal/msffi`:
+
+```go
+eng, err := msffi.New("")          // or a single schema JSON string
+defer eng.Close()
+
+err = eng.CreateTable(schemaJSON)  // single schema object
+err = eng.LoadNDJSON("items", "/path/items.ndjson")
+err = eng.ApplyBatch("items", &msffi.Batch{Ops: []msffi.BatchOp{{Op: "delete", Key: raw}}})
+err = eng.ApplyBatchJSON("items", []byte(batchJSON))
+
+resp, err := eng.Query(&msffi.QueryRequest{
+    Table: "items",
+    Filters: []msffi.Filter{{Col: "status", Op: "eq", Value: json.RawMessage("2")}},
+    Format: "rows", Select: []string{"items.id"},
+})
+resp, err = eng.QueryJSON([]byte(queryJSON))
+
+stats, err := eng.Stats()          // *msffi.TableStats (engine-wide, see §6)
+v := msffi.Version()               // "0.1.0"
+```
+
+- `New("")` creates an empty engine; `New(schemaJSON)` creates one table.
+- `QueryRequest` mirrors the core wire format (`Table`, `Filters`, `Join`,
+  `Select`, `Limit *int`, `Offset`, `Explain`, `Format`). `Filter.Value` and
+  `QueryResponse.Rows`/`Explain` keep `json.RawMessage` so large `u64` values
+  survive round-trips; `QueryResponse` tracks whether `rows` was present so an
+  empty `rows` array is preserved on marshal.
+- `EngineError{Code int, Message string}` carries the C ABI error code and
+  message; constants `CodeOK`..`CodeInternal` mirror `ms_error_code`.
+- `Engine` is safe for concurrent use: methods take an `RLock`, `Close`
+  takes the write lock so it waits for in-flight calls and is idempotent;
+  subsequent calls return `ErrClosed`.
+- Strings containing NUL bytes are rejected locally (`CodeInvalidArg`) because
+  the C ABI uses NUL-terminated strings.
+
+## 8. HTTP service (`go/cmd/memsieve-server`)
+
+### 8.1 Endpoints
 
 | method | path | body | success response |
 |---|---|---|---|
-| `POST` | `/v1/tables` | schema JSON | `201 {"table":"items","generation":1}` |
+| `POST` | `/v1/tables` | schema JSON object | `201 {"table":"items","generation":1}` |
 | `POST` | `/v1/tables/{table}/rows` | batch JSON | `200 {"table":"items","applied":2,"generation":5}` |
 | `POST` | `/v1/query` | query JSON | `200` query response (ids/rows/arrays/explain) |
 | `GET` | `/v1/tables/{table}/stats` | — | `200` table stats |
@@ -297,148 +510,178 @@ recorded when the table schema was created through the server/schema file:
 | `GET` | `/metrics` | — | Prometheus text format |
 | `GET` | `/debug/pprof/*` | — | Go pprof (`/`, `/cmdline`, `/profile`, `/symbol`, `/trace`) |
 
-### Error envelope
+All request bodies must be a single JSON value. Query and batch request
+bodies use the strict decoder, so unknown fields are rejected
+(`400 invalid_json`); schema JSON for `POST /v1/tables` is parsed
+non-strictly and unknown schema fields are ignored. There are no
+delete/update table endpoints; `POST /v1/tables` is create-only
+(`409 table_exists` on duplicate). `GET /v1/tables/{table}/stats` returns
+`404 table_not_found` for an unknown table.
+
+### 8.2 Error envelope
 
 All error responses (including 404/405 and middleware errors) use:
 
 ```json
-{"error":{"code":"limit_exceeded","message":"limit 5000 exceeds maximum 1000"}}
+{"error":{"code":"limit_exceeded","message":"limit 1001 exceeds maximum 1000"}}
 ```
 
-Selected codes and statuses:
+Codes and statuses:
 
 | status | code | when |
 |---|---|---|
-| 400 | `invalid_json` | malformed/missing/oversized-shape JSON body or unknown field |
-| 400 | `invalid_table` | invalid table name |
-| 400 | `invalid_query` / `invalid_filter` / `invalid_limit` / `invalid_format` | validation failure |
+| 400 | `invalid_json` | malformed/missing/empty request body, trailing data, or unknown field |
+| 400 | `invalid_table` | invalid table name (path, query, or stats) |
+| 400 | `invalid_query` | invalid offset, join table/kind/on/select syntax |
+| 400 | `invalid_filter` | invalid filter col shape, op, or value shape |
+| 400 | `invalid_limit` | negative `limit` |
+| 400 | `invalid_format` | unknown format, or `arrays` without non-empty `select` |
 | 400 | `limit_exceeded` | `limit` > `--max-limit` |
-| 400 | `schema_error` / `batch_error` / `query_error` | core validation/execution error |
-| 401/.. | — | (no auth in v1) |
-| 404 | `table_not_found` / `not_found` | missing table / route |
-| 405 | `method_not_allowed` | wrong HTTP method |
-| 413 | `body_too_large` | body exceeds `--max-body-bytes` |
+| 400 | `invalid_batch` | missing `ops`, missing `row`/`key`, unknown op |
+| 400 | `schema_error` | malformed schema JSON or core schema validation error |
+| 400 | `batch_error` | core batch validation/apply error (FFI `MS_ERR_BATCH`) |
+| 400 | `query_error` | core query validation/execution error (FFI `MS_ERR_QUERY`) |
+| 400 | `invalid_request` | core `MS_ERR_INVALID_ARG` during an HTTP call |
+| 400 | `invalid_utf8` | core `MS_ERR_UTF8` |
+| 404 | `table_not_found` | unknown query/join/stats table (FFI `MS_ERR_TABLE_NOT_FOUND`) |
+| 404 | `not_found` | unknown route |
+| 405 | `method_not_allowed` | wrong HTTP method for a route |
 | 409 | `table_exists` | duplicate `POST /v1/tables` |
-| 422 | `load_error` | NDJSON content error |
+| 413 | `body_too_large` | body exceeds `--max-body-bytes` |
+| 422 | `load_error` | NDJSON content error during preload / `MS_ERR_LOAD` |
 | 429 | `load_shedding` | worker semaphore saturated (`Retry-After: 1`) |
-| 500 | `internal_error` | panic recovered or internal failure |
-| 502 | `io_error` | underlying file I/O error |
-| 504 | `timeout` | query response timeout exceeded |
+| 500 | `internal_error` | recovered panic (handler or query worker), `MS_ERR_PANIC`, or internal failure |
+| 502 | `io_error` | underlying file I/O error (`MS_ERR_IO`) |
+| 504 | `timeout` | query response deadline exceeded |
 
-### Configuration (flags + environment)
+There is no authentication in v1. Responses carry `X-Request-ID` (echoed from
+the request header when it is 1–128 bytes of `[A-Za-z0-9_.-]`, otherwise 16
+random bytes hex-encoded).
+
+### 8.3 Configuration (flags + environment)
 
 | flag | env | default | meaning |
 |---|---|---|---|
 | `--addr` | `MEMSIERVE_ADDR` | `:8080` | listen address |
-| `--schema-file` | `MEMSIERVE_SCHEMA_FILE` | — | schema object or array applied at startup |
+| `--schema-file` | `MEMSIERVE_SCHEMA_FILE` | — | schema object or JSON array applied at startup |
 | `--data-dir` | `MEMSIERVE_DATA_DIR` | — | preload `<table>.ndjson` files into existing tables |
-| `--log-level` | `MEMSIERVE_LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` (JSON `slog`) |
+| `--log-level` | `MEMSIERVE_LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` (JSON `slog` to stderr) |
 | `--max-body-bytes` | `MEMSIERVE_MAX_BODY_BYTES` | `4194304` | request body limit (4 MiB) |
 | `--max-limit` | `MEMSIERVE_MAX_LIMIT` | `1000` | maximum query `limit` |
 | `--query-timeout` | `MEMSIERVE_QUERY_TIMEOUT` | `5s` | query response deadline |
 | `--max-concurrent-queries` | `MEMSIERVE_MAX_CONCURRENT_QUERIES` | `64` | in-flight engine call cap |
-| `--gzip` | `MEMSIERVE_GZIP` | `true` | gzip responses when accepted |
+| `--gzip` | `MEMSIERVE_GZIP` | `true` | gzip responses when `Accept-Encoding` allows |
 | `--shutdown-timeout` | `MEMSIERVE_SHUTDOWN_TIMEOUT` | `10s` | graceful drain timeout |
 
-Startup order: create empty engine → apply `--schema-file` (single schema
-object or JSON array) → preload `--data-dir` (`*.ndjson`, table name from the
-file name; every table must already exist) → listen. Schema and data errors
-abort startup with a non-zero exit code.
+Flags take precedence over environment variables; invalid env values and
+positional arguments abort startup. Zero/invalid numeric `server.Config`
+fields are normalized to defaults when constructing the server in Go.
 
-### Limits, timeouts and load shedding
+Startup order: create empty engine → apply `--schema-file` (single schema
+object or JSON array) → preload `--data-dir` (`*.ndjson` in sorted filename
+order; table name from the file name; every table must already exist) → listen.
+Schema and data errors abort startup with a non-zero exit code and a
+`memsieve-server: ...` message on stderr. The HTTP server uses
+`ReadHeaderTimeout: 10s` and `IdleTimeout: 120s`.
+
+### 8.4 Limits, timeouts and load shedding
 
 - Body size is enforced with `http.MaxBytesReader`; oversized bodies return
   `413 body_too_large`.
 - `limit` must be `>= 0` and `<= --max-limit`; larger values return
-  `400 limit_exceeded` (they are not silently clamped). Table names, column
-  references, filter ops/value shapes, join specs and formats are validated
-  before the engine call.
+  `400 limit_exceeded` (not silently clamped). `offset` must be `>= 0`. Table
+  names, column references, filter ops/value shapes, join specs, select
+  syntax and formats are validated before the engine call; core validation
+  (unknown columns/tags, type mismatch, key validation) reports
+  `400 query_error`/`batch_error`.
 - **cgo calls are not cancellable.** The timeout is a response deadline, not a
   cancellation of the Rust call:
-  1. A request acquires a worker slot from a bounded semaphore
-     (`--max-concurrent-queries`). If no slot is immediately available the
-     request is rejected with `429 load_shedding` and `Retry-After: 1`.
-  2. The query runs in a worker goroutine; the handler waits for either the
-     result or `--query-timeout` / client disconnect. On deadline expiry the
-     client receives `504 timeout` while the worker finishes the engine call
-     and releases its slot afterwards. At most `--max-concurrent-queries`
-     engine calls can be running or abandoned this way.
-- Requests get an `X-Request-ID` (echoed from the request header when valid,
-  otherwise generated).
+  1. The handler creates a context with `--query-timeout`. If it is already
+     expired it returns `504 timeout`.
+  2. It acquires a worker slot from a bounded semaphore
+     (`--max-concurrent-queries`) without blocking. If no slot is available
+     the request is rejected with `429 load_shedding` and `Retry-After: 1`.
+  3. The query runs in a worker goroutine; the handler waits for either the
+     result or the context deadline/client disconnect. On deadline the client
+     receives `504 timeout` while the worker finishes the engine call, sends
+     its result to the buffered channel and releases the slot in its defer.
+     At most `--max-concurrent-queries` engine calls can be running or
+     abandoned this way.
 - Access logs are structured JSON per request with `request_id`, `method`,
-  `path`, `route`, `status`, `bytes`, `duration_ms`.
+  `path`, `route`, `status`, `bytes`, `duration_ms` (`/healthz` and `/metrics`
+  logged at debug level, others at info). `route` is the path template
+  (`/v1/query`, `/v1/tables`, `/v1/tables/{table}/rows`,
+  `/v1/tables/{table}/stats`, `/healthz`, `/metrics`, `/debug/pprof/`, or
+  `other`).
 - Panic recovery converts handler and query-worker panics into a logged
-  `500 internal_error` JSON envelope (stack included in logs).
-- Optional gzip compression is applied when `Accept-Encoding: gzip` is sent
-  (configurable with `--gzip`/`MEMSIERVE_GZIP`); `/metrics` is compressed by
-  the same middleware.
+  `500 internal_error` JSON envelope (stack included in logs); the server keeps
+  serving afterwards.
+- Optional gzip compression is applied by middleware when
+  `Accept-Encoding` includes `gzip` (and not `gzip;q=0`): responses get
+  `Content-Encoding: gzip` and `Vary: Accept-Encoding`; `/metrics` is compressed
+  by the same middleware (its inner Prometheus handler has compression
+  disabled). Configurable with `--gzip` / `MEMSIERVE_GZIP`.
 - Graceful shutdown on `SIGINT`/`SIGTERM`: the HTTP server stops accepting new
-  connections and drains in-flight requests for up to `--shutdown-timeout`,
-  then the engine is freed.
+  connections and drains in-flight requests for up to `--shutdown-timeout`
+  (then forces close and returns an error), after which the engine handle is
+  freed.
 
-### Prometheus metrics (`GET /metrics`)
+### 8.5 Prometheus metrics (`GET /metrics`)
+
+The server registers only the following collectors in its own registry (no
+default Go/process collectors):
 
 | metric | type | labels |
 |---|---|---|
 | `memsieve_http_requests_total` | counter | `route`, `status` |
 | `memsieve_http_request_duration_seconds` | histogram | `route` |
-| `memsieve_query_rows_returned` | histogram | — |
-| `memsieve_batch_rows_applied_total` | counter | — |
+| `memsieve_query_rows_returned` | histogram | — (observes `len(ids)` on successful queries) |
+| `memsieve_batch_rows_applied_total` | counter | — (adds `len(ops)` on successful batch apply) |
 | `memsieve_engine_generation` | gauge | — |
 | `memsieve_engine_live_snapshots` | gauge | — |
 
-`route` is the path template (`/v1/query`, `/v1/tables`,
-`/v1/tables/{table}/rows`, `/v1/tables/{table}/stats`, `/healthz`,
-`/metrics`, `/debug/pprof/`, or `other`). Engine gauges are refreshed on
-mutations and on every scrape.
+Gauges are refreshed on successful `POST /v1/tables`, `POST .../rows` and on
+every `/metrics` scrape.
 
-## 8. Quickstart (verbatim commands)
+### 8.6 Query validation specifics
 
-Run from the repository root after `make ffi-build`:
+- `format`: `""` (default ids), `ids`, `rows`, `arrays`.
+- `arrays` requires a non-empty `select` list (`400 invalid_format`).
+- `join.kind`: empty (default inner), `inner`, `left`.
+- `join.on` must be non-empty; each key/value must be a valid column reference.
+- Filter validation checks `col` is a string or non-empty string array, `op`
+  is one of `eq`/`neq`/`in`/`range`, and value shape: non-null for
+  `eq`/`neq`, array for `in`, two-element array (or `null`) for `range`.
+- Query `select` entries are syntactically validated (1–2 dot-separated
+  identifiers); column existence is checked by the core.
+- `filters` and `join.filters` are validated the same way; errors in remote
+  filters report `invalid_filter` with a `join.filters[i]` prefix.
+
+## 9. Quickstart
+
+All commands run from the repository root after `make ffi-build`. Sample
+schema/data/query/batch files live in [`examples/`](../examples/).
 
 ```sh
-cd go && go build -o bin/memsieve-server ./cmd/memsieve-server && cd ..
-
-mkdir -p /tmp/memsieve-demo/data
-cat > /tmp/memsieve-demo/schema.json <<'JSON'
-{
-  "name": "items",
-  "columns": [
-    {"name": "id", "type": "u64"},
-    {"name": "status", "type": "u32"},
-    {"name": "bid", "type": "u64"},
-    {"name": "tag", "type": "tag32"}
-  ],
-  "primary_key": ["id"],
-  "bitmap_columns": ["status", "tag"]
-}
-JSON
-cat > /tmp/memsieve-demo/data/items.ndjson <<'JSON'
-{"id":1,"status":1,"bid":100,"tag":"sports"}
-{"id":2,"status":2,"bid":200,"tag":"news"}
-{"id":3,"status":2,"bid":300,"tag":"sports"}
-JSON
+make ffi-build
+(cd go && go build -o bin/memsieve-server ./cmd/memsieve-server)
 
 ./go/bin/memsieve-server --addr 127.0.0.1:8080 \
-  --schema-file /tmp/memsieve-demo/schema.json \
-  --data-dir /tmp/memsieve-demo/data &
+  --schema-file examples/schema.json \
+  --data-dir examples/data &
 SERVER_PID=$!
 sleep 1
 
 curl -sS http://127.0.0.1:8080/healthz
-
 curl -sS -X POST http://127.0.0.1:8080/v1/query \
   -H 'Content-Type: application/json' \
-  -d '{"table":"items","filters":[{"col":"status","op":"eq","value":2}],"select":["items.id","items.bid","items.tag"],"format":"rows","limit":10}'
-
+  -d @examples/query.json
+curl -sS -X POST http://127.0.0.1:8080/v1/query \
+  -H 'Content-Type: application/json' \
+  -d @examples/query_join.json
 curl -sS -X POST http://127.0.0.1:8080/v1/tables/items/rows \
   -H 'Content-Type: application/json' \
-  -d '{"ops":[{"op":"upsert","row":{"id":4,"status":2,"bid":400,"tag":"sports"}},{"op":"delete","key":1}]}'
-
-curl -sS -X POST http://127.0.0.1:8080/v1/query \
-  -H 'Content-Type: application/json' \
-  -d '{"table":"items","filters":[{"col":"status","op":"eq","value":2}],"format":"ids"}'
-
+  -d @examples/batch.json
 curl -sS http://127.0.0.1:8080/v1/tables/items/stats
 curl -sS http://127.0.0.1:8080/metrics | head
 

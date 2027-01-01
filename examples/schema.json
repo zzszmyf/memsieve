@@ -1,0 +1,30 @@
+[
+  {
+    "name": "items",
+    "columns": [
+      {"name": "id", "type": "u64"},
+      {"name": "campaign_id", "type": "u32"},
+      {"name": "status", "type": "u32"},
+      {"name": "region", "type": "u32"},
+      {"name": "bid", "type": "u64"},
+      {"name": "tag", "type": "tag32"},
+      {"name": "score", "type": "f64"}
+    ],
+    "primary_key": ["id"],
+    "cluster_keys": [
+      {"hash_columns": ["campaign_id"], "cluster_columns": ["bid"], "reversed": false}
+    ],
+    "bitmap_columns": ["status", "region", "tag"]
+  },
+  {
+    "name": "campaigns",
+    "columns": [
+      {"name": "id", "type": "u32"},
+      {"name": "active", "type": "bool"},
+      {"name": "budget", "type": "u64"},
+      {"name": "name", "type": "tag32"}
+    ],
+    "primary_key": ["id"],
+    "bitmap_columns": ["active"]
+  }
+]

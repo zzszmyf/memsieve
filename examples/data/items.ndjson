@@ -1,0 +1,6 @@
+{"id":1,"campaign_id":1,"status":2,"region":10,"bid":100,"tag":"sports","score":0.9}
+{"id":2,"campaign_id":2,"status":2,"region":20,"bid":200,"tag":"news","score":0.5}
+{"id":3,"campaign_id":3,"status":2,"region":10,"bid":300,"tag":"sports","score":0.7}
+{"id":4,"campaign_id":1,"status":2,"region":30,"bid":400,"tag":"auto","score":0.3}
+{"id":5,"campaign_id":2,"status":3,"region":20,"bid":500,"tag":"news","score":0.8}
+{"id":6,"campaign_id":99,"status":2,"region":10,"bid":600,"tag":"sports","score":0.1}

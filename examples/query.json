@@ -1,0 +1,11 @@
+{
+  "table": "items",
+  "filters": [
+    {"col": "status", "op": "eq", "value": 2},
+    {"col": "bid", "op": "range", "value": [100, 500]}
+  ],
+  "select": ["items.id", "items.bid", "items.tag"],
+  "format": "rows",
+  "limit": 10,
+  "explain": true
+}
