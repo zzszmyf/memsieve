@@ -163,6 +163,17 @@ impl Table {
         }
     }
 
+    /// Hints that roughly `additional` more rows will be inserted (for
+    /// example by a bulk NDJSON preload). Pre-sizes primary and cluster index
+    /// shard tables so inserts avoid repeated rehash cascades; correctness and
+    /// memory accounting are unaffected.
+    pub fn reserve_rows(&mut self, additional: usize) {
+        self.primary.reserve(additional);
+        for cluster in &mut self.clusters {
+            cluster.reserve(additional);
+        }
+    }
+
     fn map_index_error(&self, e: IndexError) -> TableError {
         match e {
             IndexError::DuplicateKey => TableError::DuplicateKey,
@@ -308,6 +319,54 @@ impl Table {
     /// dirty for a later [`rebuild_dirty_indexes`](Self::rebuild_dirty_indexes)
     /// call (used by bulk loader and batch apply).
     pub fn insert_row_deferred(&mut self, values: &[Value]) -> Result<RowId, TableError> {
+        let pk = self.schema.primary_key_columns();
+        if pk.len() == 1 {
+            let ncols = self.schema.column_count();
+            if values.len() != ncols {
+                return Err(StoreError::ValueCountMismatch {
+                    expected: ncols,
+                    got: values.len(),
+                }
+                .into());
+            }
+            let col = pk[0];
+            let expected = self.schema.columns()[col].ty;
+            let key_value = values[col];
+            if key_value.ty() != expected {
+                return Err(TableError::KeyTypeMismatch {
+                    col,
+                    expected,
+                    got: key_value.ty(),
+                });
+            }
+            let predicted = self.store.next_row_id()?;
+            if !self
+                .primary
+                .try_insert_single(key_value, predicted)
+                .map_err(|e| self.map_index_error(e))?
+            {
+                return Err(TableError::DuplicateKey);
+            }
+            let row = match self.store.insert_row(values) {
+                Ok(row) => row,
+                Err(e) => {
+                    let _ = self.primary.erase(&[key_value]);
+                    return Err(e.into());
+                }
+            };
+            debug_assert_eq!(row, predicted);
+            let clusters = &mut self.clusters;
+            for cluster in clusters {
+                cluster
+                    .insert_row(row, values)
+                    .map_err(|e| map_cluster_error(pk, e))?;
+            }
+            for idx in &mut self.bitmaps {
+                let value = values[idx.column()];
+                idx.insert(row, value).map_err(map_index_error_plain)?;
+            }
+            return Ok(row);
+        }
         let key = self.extract_key(values)?;
         if self
             .primary
@@ -321,11 +380,10 @@ impl Table {
         self.primary
             .insert(&key, row)
             .map_err(|e| self.map_index_error(e))?;
-        let pk_cols = self.schema.primary_key_columns().to_vec();
         for cluster in &mut self.clusters {
             cluster
                 .insert_row(row, values)
-                .map_err(|e| map_cluster_error(&pk_cols, e))?;
+                .map_err(|e| map_cluster_error(pk, e))?;
         }
         for idx in &mut self.bitmaps {
             let value = values[idx.column()];

@@ -465,3 +465,63 @@ The new Criterion benches `filter/eq_in_limit100`, `filter/eq_in_nolimit`,
 `crates/memsieve-core/benches/core.rs`; run them with
 `MEMSIERVE_BENCH_ITEMS=20000000 MEMSIERVE_BENCH_CAMPAIGNS=200000` for the
 20M-row dataset.
+
+### #26 Faster NDJSON preload
+
+Profiling the 1M-row `items.ndjson` preload (101 MB) showed the sequential
+loader spent ~0.7–0.9 s in `serde_json` parsing + value conversion, ~2.0 s in
+row insertion/index maintenance, and per-line `String` allocations from
+`BufRead::lines()`. Insertion breakdown: cluster index ~0.8–1.3 s (rehash
+cascades + per-row key `Vec` allocations + `Vec::splice` inserts), primary
+index ~1.0 s (per-row key `Vec`, double encode/hash, rehash cascades), bitmap
+indexes ~0.2 s, row store ~0.09 s.
+
+Implemented:
+
+- **Parallel block parsing** in `loader.rs`: `load_ndjson_file` reads bounded
+  line-aligned blocks (1 MiB target, carries partial lines across reads),
+  splits each block into line-aligned chunks, parses them with
+  `std::thread::scope` into flat `RawBatch`es (no per-line `String`/`Value`
+  map retention; `Tag32` strings live in a byte arena with spans), then applies
+  rows sequentially in input order. Dictionary interning order, duplicate-key
+  errors and line-numbered malformed/missing/unknown-column errors are
+  identical to the sequential `load_ndjson` reader (the generic reader remains
+  as the deterministic reference and now reuses its line/value buffers).
+  `Engine::load_ndjson_file` keeps its all-or-nothing clone semantics.
+- **Pre-sizing hints**: `Table::reserve_rows(additional)` pre-grows
+  `PrimaryIndex`/`ClusterIndex` shard tables (`reserve`) to avoid rehash
+  cascades; the file loader calls it once from the first block's row/byte
+  ratio.
+- **Single-column primary-key fast path** (`PrimaryIndex::try_insert_single`,
+  `RowStore::next_row_id`, `Table::insert_row_deferred`): no key `Vec`, one
+  encode/hash lookup via `Entry`, rollback on store error; shard growth check
+  is O(1) instead of looping over bit counts.
+- **Cluster index fast path**: row keys are encoded into a stack buffer when
+  width ≤ 64 bytes (no per-row `Vec`), `ClusterChunk::insert` uses
+  `copy_within` instead of `Vec::splice`, `maybe_grow` is O(1).
+
+TDD tests cover block/chunk boundaries (small blocks, multiple workers,
+long lines spanning blocks, trailing line without newline, blank lines),
+malformed lines in later blocks, duplicates across blocks, missing/unknown
+columns, and byte/row equality with the sequential loader.
+
+Local measurement (1M rows / 10k campaigns, same example harness, release;
+host was under heavy shared load, and reading the 101 MB file itself took
+~0.97 s on this host):
+
+| | baseline `be1971d` | after |
+|---|---:|---:|
+| preload runs (3 rounds) | 3.42 / 2.99 / 3.30 s | 3.80 / 1.68 / 2.02 s |
+| warm median / best | 3.30 s (303k rows/s) / 2.99 s | 2.02 s (494k rows/s) / 1.68 s (595k rows/s) |
+| estimated CPU time (minus ~0.97 s file read) | ~2.0–2.3 s | ~0.7–1.0 s (**~2.2–2.8×**) |
+| peak RSS (`/usr/bin/time -l`) | 302.4 MB (288 MiB) | 317.8 MB (303 MiB) |
+| logical `table.memory_usage()` | 165.1 MB | 161.7 MB (-2.0%) |
+
+The small RSS increase is the bounded 1 MiB block + parsed raw batches (thread
+stacks/buffers); per-line `String` allocations are gone and the parse/apply CPU
+cost is ~2.2–2.8× lower. On a host with normal page-cache I/O the wall-clock
+gain is ~2×+; on tencent-us the old 20M-row preload was 95.7 s (209k rows/s),
+so the same CPU reductions should cut the 20M preload substantially (the
+bounded-memory block pipeline scales linearly; not re-run on tencent-us here).
+At 5M rows the new loader loaded 5,000,000 rows to 798.6 MB logical memory
+(RSS 1.03 GB) and `Engine::stats()` took 11–18 ms.

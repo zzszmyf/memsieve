@@ -225,6 +225,14 @@ impl RowStore {
         self.live
     }
 
+    /// Row id that the next [`insert_row`](Self::insert_row) will use.
+    pub(crate) fn next_row_id(&self) -> Result<RowId, StoreError> {
+        match self.free.last() {
+            Some(&id) => Ok(id),
+            None => u32::try_from(self.row_count()).map_err(|_| StoreError::TooManyRows),
+        }
+    }
+
     /// Number of tombstoned slots on the free list.
     pub fn free_count(&self) -> usize {
         self.free.len()

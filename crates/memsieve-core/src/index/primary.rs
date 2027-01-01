@@ -201,9 +201,9 @@ impl PrimaryIndex {
     }
 
     fn maybe_grow(&mut self) {
-        let target = shard_bits_for(self.len + 1, PRIMARY_ENTRIES_PER_SHARD);
-        if target > self.shard_bits {
-            self.rehash(target);
+        let needed_shards = (self.len + 1).div_ceil(PRIMARY_ENTRIES_PER_SHARD);
+        if needed_shards > (1usize << self.shard_bits) {
+            self.rehash(shard_bits_for(self.len + 1, PRIMARY_ENTRIES_PER_SHARD));
         }
     }
 
@@ -253,6 +253,51 @@ impl PrimaryIndex {
         } else {
             Ok(encode_key(key))
         }
+    }
+
+    /// Pre-grows the shard table for `additional` more entries.
+    ///
+    /// Subsequent inserts up to that size avoid the incremental rehash
+    /// cascade (bulk preloads call this with the expected row count).
+    pub fn reserve(&mut self, additional: usize) {
+        let target = shard_bits_for(
+            self.len.saturating_add(additional),
+            PRIMARY_ENTRIES_PER_SHARD,
+        );
+        if target > self.shard_bits {
+            self.rehash(target);
+        }
+    }
+
+    /// Inserts a single-column key without building a key vector.
+    ///
+    /// Returns `Ok(false)` if the key already exists (no mutation).
+    pub fn try_insert_single(&mut self, value: Value, row_id: RowId) -> Result<bool, IndexError> {
+        if self.key_types.len() != 1 {
+            return Err(IndexError::KeyWidthMismatch {
+                expected: 1,
+                got: self.key_types.len(),
+            });
+        }
+        if value.ty() != self.key_types[0] {
+            return Err(IndexError::KeyTypeMismatch {
+                col: 0,
+                expected: self.key_types[0],
+                got: value.ty(),
+            });
+        }
+        let mut buf = [0u8; 8];
+        write_value_into(value, &mut buf[..self.width]);
+        let bytes = &buf[..self.width];
+        self.maybe_grow();
+        let idx = self.shard_index(bytes);
+        let map = self.ensure_shard_map(idx);
+        if map.contains_key(bytes) {
+            return Ok(false);
+        }
+        map.insert(EncodedKey::from_slice(bytes), row_id);
+        self.len += 1;
+        Ok(true)
     }
 
     /// Inserts a new key. Returns [`IndexError::DuplicateKey`] if present.

@@ -76,7 +76,16 @@ impl ClusterChunk {
     fn insert(&mut self, pos: usize, key: &[u8], row: RowId) {
         debug_assert_eq!(key.len(), self.key_width);
         let w = self.key_width;
-        self.keys.splice(pos * w..pos * w, key.iter().copied());
+        let byte_pos = pos * w;
+        if pos == self.rows.len() {
+            self.keys.extend_from_slice(key);
+            self.rows.push(row);
+            return;
+        }
+        let old_len = self.keys.len();
+        self.keys.resize(old_len + w, 0);
+        self.keys.copy_within(byte_pos..old_len, byte_pos + w);
+        self.keys[byte_pos..byte_pos + w].copy_from_slice(key);
         self.rows.insert(pos, row);
     }
 
@@ -509,6 +518,21 @@ impl ClusterIndex {
         self.len = 0;
     }
 
+    /// Pre-grows the shard table for `additional` more entries so bulk
+    /// preloads avoid repeated rehash cascades.
+    pub fn reserve(&mut self, additional: usize) {
+        if self.hash_width == 0 {
+            return;
+        }
+        let target = shard_bits_for(
+            self.len.saturating_add(additional),
+            CLUSTER_ENTRIES_PER_SHARD,
+        );
+        if target > self.shard_bits {
+            self.rehash(target);
+        }
+    }
+
     #[inline]
     fn shard_index_prefix(&self, prefix: &[u8]) -> usize {
         if self.hash_width == 0 {
@@ -534,9 +558,9 @@ impl ClusterIndex {
         if self.hash_width == 0 {
             return;
         }
-        let target = shard_bits_for(self.len + 1, CLUSTER_ENTRIES_PER_SHARD);
-        if target > self.shard_bits {
-            self.rehash(target);
+        let needed_shards = (self.len + 1).div_ceil(CLUSTER_ENTRIES_PER_SHARD);
+        if needed_shards > (1usize << self.shard_bits) {
+            self.rehash(shard_bits_for(self.len + 1, CLUSTER_ENTRIES_PER_SHARD));
         }
     }
 
@@ -624,7 +648,28 @@ impl ClusterIndex {
     }
 
     fn encode_row_key(&self, row_values: &[Value]) -> Result<Vec<u8>, IndexError> {
-        let mut out = Vec::with_capacity(self.hash_width + self.cluster_width);
+        let mut out = vec![0u8; self.hash_width + self.cluster_width];
+        self.encode_row_key_to(row_values, &mut out)?;
+        Ok(out)
+    }
+
+    /// Writes the encoded row key into `out` (exact key width) without
+    /// allocating.
+    fn encode_row_key_to(&self, row_values: &[Value], out: &mut [u8]) -> Result<(), IndexError> {
+        fn write_one(value: Value, reversed: bool, out: &mut [u8]) {
+            let key = value.sort_key();
+            match value.ty().encoded_width() {
+                1 => out[0] = key as u8,
+                4 => out[..4].copy_from_slice(&(key as u32).to_be_bytes()),
+                _ => out[..8].copy_from_slice(&key.to_be_bytes()),
+            }
+            if reversed {
+                for b in out {
+                    *b = !*b;
+                }
+            }
+        }
+        let mut pos = 0usize;
         for (col, (slot, expected)) in self
             .hash_cols
             .iter()
@@ -641,7 +686,9 @@ impl ClusterIndex {
                     got: value.ty(),
                 });
             }
-            value.encode_sortable(&mut out);
+            let w = expected.encoded_width();
+            write_one(value, false, &mut out[pos..pos + w]);
+            pos += w;
         }
         for (col, (slot, expected)) in self
             .cluster_cols
@@ -659,13 +706,12 @@ impl ClusterIndex {
                     got: value.ty(),
                 });
             }
-            if self.reversed {
-                value.encode_sortable_reversed(&mut out);
-            } else {
-                value.encode_sortable(&mut out);
-            }
+            let w = expected.encoded_width();
+            write_one(value, self.reversed, &mut out[pos..pos + w]);
+            pos += w;
         }
-        Ok(out)
+        debug_assert_eq!(pos, out.len());
+        Ok(())
     }
 
     /// Inserts `row_id` under `(hash_key, cluster_key)`.
@@ -680,13 +726,13 @@ impl ClusterIndex {
     ) -> Result<bool, IndexError> {
         let mut key = self.encode_hash(hash_key)?;
         key.extend_from_slice(&self.encode_cluster(cluster_key)?);
-        Ok(self.insert_encoded(key, row_id))
+        Ok(self.insert_encoded(&key, row_id))
     }
 
-    fn insert_encoded(&mut self, key: Vec<u8>, row_id: RowId) -> bool {
+    fn insert_encoded(&mut self, key: &[u8], row_id: RowId) -> bool {
         self.maybe_grow();
-        let idx = self.shard_index_key(&key);
-        let added = self.ensure_shard(idx).insert(&key, row_id);
+        let idx = self.shard_index_key(key);
+        let added = self.ensure_shard(idx).insert(key, row_id);
         if added {
             self.len += 1;
         }
@@ -695,8 +741,15 @@ impl ClusterIndex {
 
     /// Inserts a row using values from a full row slice.
     pub fn insert_row(&mut self, row_id: RowId, row_values: &[Value]) -> Result<bool, IndexError> {
-        let key = self.encode_row_key(row_values)?;
-        Ok(self.insert_encoded(key, row_id))
+        let width = self.hash_width + self.cluster_width;
+        if width <= 64 {
+            let mut buf = [0u8; 64];
+            self.encode_row_key_to(row_values, &mut buf[..width])?;
+            Ok(self.insert_encoded(&buf[..width], row_id))
+        } else {
+            let key = self.encode_row_key(row_values)?;
+            Ok(self.insert_encoded(&key, row_id))
+        }
     }
 
     /// Removes `row_id` from `(hash_key, cluster_key)`; returns whether it
