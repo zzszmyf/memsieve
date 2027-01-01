@@ -7,3 +7,11 @@ repository.workspace = true
 description = "In-memory table engine: columnar storage, bitmap indexes, filters, joins and snapshots"
 
 [dependencies]
+hashbrown = "0.17"
+roaring = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+proptest = "1"

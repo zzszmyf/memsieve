@@ -5,5 +5,9 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod schema;
+
+pub use schema::{ClusterKey, ColumnType, SchemaError, TableSchema, TableSchemaBuilder};
+
 /// Engine version reported by FFI and `/metrics`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
