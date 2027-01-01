@@ -323,6 +323,19 @@ enum ExecStrategy {
 /// is at most `driver_estimate / STREAM_COST_FACTOR`.
 const STREAM_COST_FACTOR: f64 = 8.0;
 
+/// Absolute cap on the expected number of streaming candidate checks.
+///
+/// A streaming check costs roughly two orders of magnitude more than one
+/// bitmap word AND (posting merge + roaring `contains` + residual evaluation vs
+/// a packed 64-bit AND), while full intersection scales with the table's row
+/// space rather than with the requested limit. Comparing only against the
+/// driver estimate lets a large table pick streaming for a selective
+/// conjunction with a residual even when tens of thousands of checks are
+/// expected (measured at 20M rows: 4.5 ms vs 3.0 ms full intersection). Cap
+/// the expected checks in absolute terms so streaming is reserved for small
+/// limits / high pass rates.
+const MAX_STREAM_CHECKS: f64 = 8_000.0;
+
 fn should_stream(local: &Table, plan: &Plan, needed: usize, _strategy: ExecStrategy) -> bool {
     #[cfg(test)]
     if _strategy == ExecStrategy::ForceFull {
@@ -374,7 +387,8 @@ fn should_stream(local: &Table, plan: &Plan, needed: usize, _strategy: ExecStrat
     let residual_count = plan.predicates.iter().filter(|p| p.index.is_none()).count();
     let residual_pass = 0.5f64.powi(residual_count.min(8) as i32);
     let expected_checks = (needed as f64) / (pass_rate * residual_pass).max(1e-12);
-    expected_checks * STREAM_COST_FACTOR <= dp.estimate as f64
+    expected_checks <= MAX_STREAM_CHECKS
+        && expected_checks * STREAM_COST_FACTOR <= dp.estimate as f64
 }
 
 /// Builds the streaming candidate iterator and membership checks for the
