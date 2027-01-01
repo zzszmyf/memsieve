@@ -1,10 +1,10 @@
 //! In-memory table combining the row store with indexes.
 
 use crate::batch::{ApplyStats, WriteBatch};
+use crate::index::{IndexError, PrimaryIndex};
 use crate::schema::{ColumnType, TableSchema};
 use crate::store::{RowStore, StoreError};
 use crate::value::{Dictionary, RowId, Value, ValueError, ValueRef};
-use hashbrown::HashMap;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
 
@@ -41,6 +41,9 @@ pub enum TableError {
     /// Value conversion error.
     #[error(transparent)]
     Value(#[from] ValueError),
+    /// Index error.
+    #[error(transparent)]
+    Index(#[from] IndexError),
 }
 
 /// Result of an upsert.
@@ -53,14 +56,11 @@ pub enum UpsertOutcome {
 }
 
 /// In-memory table: columnar store plus (incrementally maintained) indexes.
-///
-/// For issue #5 the primary-key lookup uses a plain key map; issue #6 replaces
-/// it with the dedicated hash index (same observable semantics).
 #[derive(Debug, Clone)]
 pub struct Table {
     schema: Arc<TableSchema>,
     store: RowStore,
-    by_key: HashMap<Vec<Value>, RowId>,
+    primary: PrimaryIndex,
 }
 
 impl Table {
@@ -72,10 +72,43 @@ impl Table {
     /// Creates an empty table from a shared schema handle.
     pub fn from_shared(schema: Arc<TableSchema>) -> Self {
         let store = RowStore::new(Arc::clone(&schema));
+        let key_types = schema
+            .primary_key_columns()
+            .iter()
+            .map(|&col| schema.columns()[col].ty)
+            .collect();
         Self {
             schema,
             store,
-            by_key: HashMap::new(),
+            primary: PrimaryIndex::new(key_types),
+        }
+    }
+
+    /// Primary-key hash index.
+    pub fn primary_index(&self) -> &PrimaryIndex {
+        &self.primary
+    }
+
+    fn map_index_error(&self, e: IndexError) -> TableError {
+        match e {
+            IndexError::DuplicateKey => TableError::DuplicateKey,
+            IndexError::KeyWidthMismatch { expected, got } => {
+                TableError::KeyWidthMismatch { expected, got }
+            }
+            IndexError::KeyTypeMismatch { col, expected, got } => {
+                let schema_col = self
+                    .schema
+                    .primary_key_columns()
+                    .get(col)
+                    .copied()
+                    .unwrap_or(col);
+                TableError::KeyTypeMismatch {
+                    col: schema_col,
+                    expected,
+                    got,
+                }
+            }
+            other => TableError::Index(other),
         }
     }
 
@@ -182,7 +215,7 @@ impl Table {
     /// Looks up a row by primary key with structured key validation errors.
     pub fn lookup_key_checked(&self, key: &[Value]) -> Result<Option<RowId>, TableError> {
         self.validate_key(key)?;
-        Ok(self.by_key.get(key).copied())
+        self.primary.get(key).map_err(|e| self.map_index_error(e))
     }
 
     /// True if a row with this primary key exists.
@@ -193,23 +226,36 @@ impl Table {
     /// Inserts a new row; rejects duplicate primary keys.
     pub fn insert_row(&mut self, values: &[Value]) -> Result<RowId, TableError> {
         let key = self.extract_key(values)?;
-        if self.by_key.contains_key(&key) {
+        if self
+            .primary
+            .get(&key)
+            .map_err(|e| self.map_index_error(e))?
+            .is_some()
+        {
             return Err(TableError::DuplicateKey);
         }
         let row = self.store.insert_row(values)?;
-        self.by_key.insert(key, row);
+        self.primary
+            .insert(&key, row)
+            .map_err(|e| self.map_index_error(e))?;
         Ok(row)
     }
 
     /// Inserts a new row or updates the existing row with the same key.
     pub fn upsert_row(&mut self, values: &[Value]) -> Result<UpsertOutcome, TableError> {
         let key = self.extract_key(values)?;
-        if let Some(&row) = self.by_key.get(&key) {
+        if let Some(row) = self
+            .primary
+            .get(&key)
+            .map_err(|e| self.map_index_error(e))?
+        {
             self.store.update_row(row, values)?;
             Ok(UpsertOutcome::Updated(row))
         } else {
             let row = self.store.insert_row(values)?;
-            self.by_key.insert(key, row);
+            self.primary
+                .insert(&key, row)
+                .map_err(|e| self.map_index_error(e))?;
             Ok(UpsertOutcome::Inserted(row))
         }
     }
@@ -217,7 +263,11 @@ impl Table {
     /// Deletes the row with this primary key; returns whether it existed.
     pub fn delete_by_key(&mut self, key: &[Value]) -> Result<bool, TableError> {
         self.validate_key(key)?;
-        let Some(row) = self.by_key.remove(key) else {
+        let Some(row) = self
+            .primary
+            .erase(key)
+            .map_err(|e| self.map_index_error(e))?
+        else {
             return Ok(false);
         };
         self.store.delete_row(row)?;
@@ -246,37 +296,14 @@ impl Table {
 
     /// Approximate heap usage in bytes.
     pub fn memory_usage(&self) -> usize {
-        let key_bytes: usize = self
-            .by_key
-            .keys()
-            .map(|k| k.capacity() * std::mem::size_of::<Value>() + 16)
-            .sum();
-        self.store.memory_usage() + key_bytes + self.by_key.capacity() * (16 + 8)
+        self.store.memory_usage() + self.primary.memory_usage()
     }
 
     /// Verifies store and index invariants.
     pub fn check_invariants(&self) -> Result<(), String> {
         self.store.check_invariants()?;
-        if self.by_key.len() != self.store.live_count() {
-            return Err(format!(
-                "key map has {} entries but store has {} live rows",
-                self.by_key.len(),
-                self.store.live_count()
-            ));
-        }
-        for (key, &row) in &self.by_key {
-            if !self.store.is_alive(row) {
-                return Err(format!("key map points at dead row {row}"));
-            }
-            let row_vals = self.store.get_row(row).map_err(|e| e.to_string())?;
-            let actual = self.extract_key(&row_vals).map_err(|e| e.to_string())?;
-            if actual != *key {
-                return Err(format!(
-                    "key map entry for row {row} disagrees with row values"
-                ));
-            }
-        }
-        Ok(())
+        self.primary
+            .check_invariants(&self.store, self.schema.primary_key_columns())
     }
 }
 
