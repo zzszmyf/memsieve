@@ -505,6 +505,22 @@ pub fn execute_request(
     execute(local, remote, dict, &query)
 }
 
+/// Serializes a query result into a pre-sized buffer.
+///
+/// Avoids repeated `String` growth reallocations from `serde_json::to_string`;
+/// the returned `String` reuses the vector buffer without an extra copy.
+pub(crate) fn serialize_result(result: &QueryResult) -> Result<String, QueryError> {
+    let capacity = match &result.rows {
+        Some(rows) => 64 + rows.len() * 64,
+        None => 64 + result.ids.len() * 8,
+    };
+    let mut buf = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut buf, result)
+        .map_err(|e| QueryError::InvalidQuery(format!("failed to serialize result: {e}")))?;
+    String::from_utf8(buf)
+        .map_err(|e| QueryError::InvalidQuery(format!("failed to serialize result: {e}")))
+}
+
 /// Resolves a JSON query request, executes it and returns the JSON response.
 pub fn execute_request_json(
     local: &Table,
@@ -515,6 +531,5 @@ pub fn execute_request_json(
     let req: QueryRequest = serde_json::from_str(req_json)
         .map_err(|e| QueryError::InvalidQuery(format!("invalid JSON request: {e}")))?;
     let result = execute_request(local, remote, dict, &req)?;
-    serde_json::to_string(&result)
-        .map_err(|e| QueryError::InvalidQuery(format!("failed to serialize result: {e}")))
+    serialize_result(&result)
 }

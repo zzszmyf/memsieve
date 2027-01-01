@@ -197,8 +197,7 @@ impl Catalog {
         let req: QueryRequest = serde_json::from_str(req_json)
             .map_err(|e| QueryError::InvalidQuery(format!("invalid JSON request: {e}")))?;
         let result = self.query(&req)?;
-        serde_json::to_string(&result)
-            .map_err(|e| QueryError::InvalidQuery(format!("failed to serialize result: {e}")))
+        crate::query::exec::serialize_result(&result)
     }
 
     fn bump(mut self) -> Self {

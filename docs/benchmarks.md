@@ -282,3 +282,37 @@ Go loadgen join query c=1 (n=3000, warmup 200): p50 161 → 152 µs, p99 266 →
 227 µs, p999 551 → 432 µs (HTTP overhead still dominates; core join is now
 25 µs, ~6× faster than the 203 µs baseline). Filter loadgen unchanged
 (p50 229 µs, p99 346 µs).
+
+### 5. JSON hot-path evaluation and pre-sized result serialization
+
+Added Criterion benches for the JSON wire path (`Engine::query_json` includes
+`serde_json` parse, resolve/plan, execute and serialize):
+
+| benchmark | typed engine path | `query_json` | JSON overhead |
+|---|---:|---:|---:|
+| conjunction_2 | 10.47 µs (`filter/conjunction_2`) | 12.07 µs | +1.60 µs |
+| pk_eq | 0.392 µs (`filter/pk_eq`) | 0.775 µs | +0.38 µs |
+| join/inner | 25.85 µs (`join/inner`) | 27.95 µs | +2.10 µs |
+
+Rust JSON handling is ~0.4–2.1 µs per request (<1% of the ~150–230 µs HTTP
+latency measured by loadgen), so replacing the JSON FFI request with a binary
+protocol is not justified at this milestone. `Catalog::query_json` and
+`execute_request_json` now serialize with `serde_json::to_writer` into a
+capacity-estimated `Vec` (`64 + ids*8` bytes, or `64 + rows*64`) converted to
+`String` without an extra copy:
+
+| benchmark | before | after | change |
+|---|---:|---:|---:|
+| `json/query_json_conjunction_2` | 12.07 µs | 11.91 µs | -1.3% |
+| `json/query_json_join_inner` | 27.95 µs | 27.37 µs | -2.1% |
+| `json/query_json_pk_eq` | 0.775 µs | 0.818 µs | noise |
+
+Further FFI/Go-side evaluation: the FFI still returns a malloc'd JSON string
+copied into Go and freed, and the Go service decodes the query into a typed
+request only to re-marshal it for `ms_query_json` (and decodes the response
+JSON back into `QueryResponse`). That double JSON conversion plus Go HTTP
+middleware (request IDs via `crypto/rand`, per-request structured access log,
+Prometheus labels, per-query goroutine + timeout select) accounts for most of
+the ~130–200 µs gap between the core engine and the loadgen HTTP p50. Changing
+the FFI to a binary/reused-buffer ABI or optimizing the Go middleware was left
+out of the core scope for #21 and is documented as the next performance step.

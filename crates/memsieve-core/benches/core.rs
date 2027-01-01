@@ -227,6 +227,25 @@ fn bench_join(c: &mut Criterion) {
     });
 }
 
+fn bench_json(c: &mut Criterion) {
+    let f = fixture();
+    let conj2 = r#"{"table":"items","filters":[{"col":"status","op":"eq","value":1},{"col":"region","op":"eq","value":7}],"limit":100}"#;
+    c.bench_function("json/query_json_conjunction_2", |b| {
+        b.iter(|| f.engine.query_json(conj2).expect("query_json ok"));
+    });
+    let pk = format!(
+        r#"{{"table":"items","filters":[{{"col":"id","op":"eq","value":{}}}],"limit":100}}"#,
+        f.items / 2
+    );
+    c.bench_function("json/query_json_pk_eq", |b| {
+        b.iter(|| f.engine.query_json(&pk).expect("query_json ok"));
+    });
+    let join = r#"{"table":"items","filters":[{"col":"status","op":"eq","value":1},{"col":"region","op":"eq","value":7}],"join":{"table":"campaigns","on":{"items.campaign_id":"campaigns.id"},"kind":"inner","filters":[{"col":"active","op":"eq","value":true}]},"limit":100}"#;
+    c.bench_function("json/query_json_join_inner", |b| {
+        b.iter(|| f.engine.query_json(join).expect("query_json ok"));
+    });
+}
+
 fn bench_updates(c: &mut Criterion) {
     let f = fixture();
     for (label, ops) in [
@@ -289,6 +308,7 @@ fn criterion_config() -> Criterion {
 fn benches(c: &mut Criterion) {
     bench_filters(c);
     bench_join(c);
+    bench_json(c);
     bench_updates(c);
 }
 
