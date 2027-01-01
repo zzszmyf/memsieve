@@ -1,6 +1,6 @@
 //! Primary-key hash index.
 
-use super::IndexError;
+use super::{mix_hash, shard_bits_for, IndexError};
 use crate::schema::ColumnType;
 use crate::store::RowStore;
 use crate::value::{RowId, Value};
@@ -8,6 +8,7 @@ use hashbrown::HashMap;
 use std::borrow::Borrow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 const INLINE_CAP: usize = 32;
 
@@ -123,12 +124,33 @@ pub fn encode_key(values: &[Value]) -> EncodedKey {
     EncodedKey::from_slice(&bytes)
 }
 
-/// Hash index mapping composite primary keys to [`RowId`].
-#[derive(Debug, Clone, Default)]
+/// Sharded copy-on-write hash index mapping composite primary keys to
+/// [`RowId`].
+///
+/// Keys are partitioned into a power-of-two number of shards by a hash of the
+/// encoded key. The shard vector holds `Arc<HashMap>`s: cloning the index is
+/// cheap (one `Arc` bump per shard) and insert/erase clone only the touched
+/// shard. Shard count grows automatically (rehashing) so large tables keep
+/// ~[`PRIMARY_ENTRIES_PER_SHARD`] entries per shard and small sparse batches
+/// touch only a small fraction of the index.
+#[derive(Debug, Clone)]
 pub struct PrimaryIndex {
     key_types: Vec<ColumnType>,
     width: usize,
-    map: HashMap<EncodedKey, RowId>,
+    shard_bits: u32,
+    shards: Arc<Vec<Option<Arc<ShardMap>>>>,
+    len: usize,
+}
+
+type ShardMap = HashMap<EncodedKey, RowId>;
+
+/// Target number of entries per shard before rehashing.
+pub const PRIMARY_ENTRIES_PER_SHARD: usize = 32;
+
+impl Default for PrimaryIndex {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl PrimaryIndex {
@@ -138,7 +160,9 @@ impl PrimaryIndex {
         Self {
             key_types,
             width,
-            map: HashMap::new(),
+            shard_bits: 0,
+            shards: Arc::new(vec![None]),
+            len: 0,
         }
     }
 
@@ -149,17 +173,55 @@ impl PrimaryIndex {
 
     /// Number of entries.
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.len
     }
 
     /// True when the index is empty.
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len == 0
     }
 
     /// Removes all entries.
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.shard_bits = 0;
+        self.shards = Arc::new(vec![None]);
+        self.len = 0;
+    }
+
+    #[inline]
+    fn shard_index(&self, bytes: &[u8]) -> usize {
+        let mask = (1usize << self.shard_bits) - 1;
+        (mix_hash(bytes) as usize) & mask
+    }
+
+    fn ensure_shard_map(&mut self, idx: usize) -> &mut ShardMap {
+        let shards = Arc::make_mut(&mut self.shards);
+        let slot = shards[idx].get_or_insert_with(|| Arc::new(HashMap::new()));
+        Arc::make_mut(slot)
+    }
+
+    fn maybe_grow(&mut self) {
+        let target = shard_bits_for(self.len + 1, PRIMARY_ENTRIES_PER_SHARD);
+        if target > self.shard_bits {
+            self.rehash(target);
+        }
+    }
+
+    fn rehash(&mut self, new_bits: u32) {
+        let new_len = 1usize << new_bits;
+        let old = std::mem::replace(&mut self.shards, Arc::new(vec![None; new_len]));
+        self.shard_bits = new_bits;
+        let mask = new_len - 1;
+        let mut new_shards: Vec<Option<Arc<ShardMap>>> = vec![None; new_len];
+        for shard in old.iter().flatten() {
+            let map = (**shard).clone();
+            for (key, row) in map {
+                let idx = (mix_hash(key.as_slice()) as usize) & mask;
+                let slot = new_shards[idx].get_or_insert_with(|| Arc::new(HashMap::new()));
+                Arc::make_mut(slot).insert(key, row);
+            }
+        }
+        self.shards = Arc::new(new_shards);
     }
 
     fn validate_key(&self, key: &[Value]) -> Result<(), IndexError> {
@@ -196,23 +258,60 @@ impl PrimaryIndex {
     /// Inserts a new key. Returns [`IndexError::DuplicateKey`] if present.
     pub fn insert(&mut self, key: &[Value], row_id: RowId) -> Result<(), IndexError> {
         let encoded = self.encode(key)?;
-        if self.map.contains_key(encoded.as_slice()) {
+        let idx = self.shard_index(encoded.as_slice());
+        if self.shards[idx]
+            .as_ref()
+            .is_some_and(|m| m.contains_key(encoded.as_slice()))
+        {
             return Err(IndexError::DuplicateKey);
         }
-        self.map.insert(encoded, row_id);
+        self.maybe_grow();
+        let idx = self.shard_index(encoded.as_slice());
+        self.ensure_shard_map(idx).insert(encoded, row_id);
+        self.len += 1;
         Ok(())
     }
 
     /// Inserts or replaces a key, returning the previous row id.
     pub fn upsert(&mut self, key: &[Value], row_id: RowId) -> Result<Option<RowId>, IndexError> {
         let encoded = self.encode(key)?;
-        Ok(self.map.insert(encoded, row_id))
+        let idx = self.shard_index(encoded.as_slice());
+        let existed = self.shards[idx]
+            .as_ref()
+            .is_some_and(|m| m.contains_key(encoded.as_slice()));
+        if !existed {
+            self.maybe_grow();
+        }
+        let idx = self.shard_index(encoded.as_slice());
+        let prev = self.ensure_shard_map(idx).insert(encoded, row_id);
+        if prev.is_none() {
+            self.len += 1;
+        }
+        Ok(prev)
     }
 
     /// Removes a key, returning its row id.
     pub fn erase(&mut self, key: &[Value]) -> Result<Option<RowId>, IndexError> {
         let encoded = self.encode(key)?;
-        Ok(self.map.remove(encoded.as_slice()))
+        let idx = self.shard_index(encoded.as_slice());
+        let Some(shard) = self.shards[idx].as_ref() else {
+            return Ok(None);
+        };
+        if !shard.contains_key(encoded.as_slice()) {
+            return Ok(None);
+        }
+        let (removed, empty) = {
+            let map = self.ensure_shard_map(idx);
+            let removed = map.remove(encoded.as_slice());
+            (removed, map.is_empty())
+        };
+        if empty {
+            Arc::make_mut(&mut self.shards)[idx] = None;
+        }
+        if removed.is_some() {
+            self.len -= 1;
+        }
+        Ok(removed)
     }
 
     /// Looks up a key without allocating for keys up to 64 bytes.
@@ -221,16 +320,20 @@ impl PrimaryIndex {
         if self.width <= 64 {
             let mut buf = [0u8; 64];
             write_values_into(key, &mut buf[..self.width]);
-            Ok(self.map.get(&buf[..self.width] as &[u8]).copied())
+            let bytes = &buf[..self.width];
+            Ok(self.get_encoded(bytes))
         } else {
             let encoded = encode_key(key);
-            Ok(self.map.get(encoded.as_slice()).copied())
+            Ok(self.get_encoded(encoded.as_slice()))
         }
     }
 
     /// Looks up raw encoded key bytes.
     pub fn get_encoded(&self, bytes: &[u8]) -> Option<RowId> {
-        self.map.get(bytes).copied()
+        let idx = self.shard_index(bytes);
+        self.shards[idx]
+            .as_ref()
+            .and_then(|m| m.get(bytes).copied())
     }
 
     /// True when the key is present.
@@ -264,7 +367,7 @@ impl PrimaryIndex {
                 });
             }
         }
-        self.map.clear();
+        self.clear();
         let mut key = Vec::with_capacity(key_cols.len());
         for row in store.iter_live() {
             key.clear();
@@ -290,10 +393,38 @@ impl PrimaryIndex {
                 self.key_types.len()
             ));
         }
-        if self.map.len() != store.live_count() {
+        let mut total = 0usize;
+        for shard in self.shards.iter() {
+            let Some(map) = shard else { continue };
+            total += map.len();
+            for (key, &row) in map.iter() {
+                if !store.is_alive(row) {
+                    return Err(format!("index entry points at dead row {row}"));
+                }
+                let mut expected_key = Vec::with_capacity(key_cols.len());
+                for &col in key_cols {
+                    expected_key.push(
+                        store
+                            .get_value_checked(row, col)
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                let encoded = self.encode(&expected_key).map_err(|e| e.to_string())?;
+                if encoded.as_slice() != key.as_slice() {
+                    return Err(format!("index entry for row {row} has wrong key"));
+                }
+            }
+        }
+        if total != self.len {
+            return Err(format!(
+                "index shard entries {total} disagree with len {}",
+                self.len
+            ));
+        }
+        if self.len != store.live_count() {
             return Err(format!(
                 "index has {} entries but store has {} live rows",
-                self.map.len(),
+                self.len,
                 store.live_count()
             ));
         }
@@ -307,42 +438,69 @@ impl PrimaryIndex {
                 );
             }
             let encoded = self.encode(&key).map_err(|e| e.to_string())?;
-            match self.map.get(encoded.as_slice()) {
-                Some(&found) if found == row => {}
-                Some(&found) => return Err(format!("live row {row} maps to row {found} in index")),
+            match self.get_encoded(encoded.as_slice()) {
+                Some(found) if found == row => {}
+                Some(found) => return Err(format!("live row {row} maps to row {found} in index")),
                 None => return Err(format!("live row {row} missing from index")),
-            }
-        }
-        for (key, &row) in &self.map {
-            if !store.is_alive(row) {
-                return Err(format!("index entry points at dead row {row}"));
-            }
-            let mut expected_key = Vec::with_capacity(key_cols.len());
-            for &col in key_cols {
-                expected_key.push(
-                    store
-                        .get_value_checked(row, col)
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-            let encoded = self.encode(&expected_key).map_err(|e| e.to_string())?;
-            if encoded.as_slice() != key.as_slice() {
-                return Err(format!("index entry for row {row} has wrong key"));
             }
         }
         Ok(())
     }
 
-    /// Approximate heap usage in bytes.
-    pub fn memory_usage(&self) -> usize {
+    fn map_memory(map: &ShardMap) -> usize {
         let entry = std::mem::size_of::<EncodedKey>() + std::mem::size_of::<RowId>();
-        let heap_keys: usize = self
-            .map
-            .keys()
-            .filter(|k| !k.is_inline())
-            .map(|k| k.len())
+        let heap_keys: usize = map.keys().filter(|k| !k.is_inline()).map(|k| k.len()).sum();
+        map.capacity() * (entry + 1) + heap_keys
+    }
+
+    /// Approximate heap usage in bytes (sharing counted in full).
+    pub fn memory_usage(&self) -> usize {
+        let shards: usize = self
+            .shards
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(|s| Self::map_memory(s))
             .sum();
-        self.map.capacity() * (entry + 1) + heap_keys
+        shards
+            + self.shards.capacity() * std::mem::size_of::<Option<Arc<ShardMap>>>()
+            + std::mem::size_of::<Self>()
+    }
+
+    /// Heap bytes exclusively owned by this index instance.
+    pub fn unique_memory_usage(&self) -> usize {
+        let shards: usize = self
+            .shards
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .filter(|s| Arc::strong_count(s) == 1)
+            .map(|s| Self::map_memory(s))
+            .sum();
+        shards
+            + self.shards.capacity() * std::mem::size_of::<Option<Arc<ShardMap>>>()
+            + std::mem::size_of::<Self>()
+    }
+
+    /// Deep copy that unshares every shard map.
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            key_types: self.key_types.clone(),
+            width: self.width,
+            shard_bits: self.shard_bits,
+            shards: Arc::new(
+                self.shards
+                    .iter()
+                    .map(|s| s.as_ref().map(|m| Arc::new((**m).clone())))
+                    .collect(),
+            ),
+            len: self.len,
+        }
+    }
+
+    #[cfg(test)]
+    fn inject_raw(&mut self, bytes: &[u8], row: RowId) {
+        let key = EncodedKey::from_slice(bytes);
+        let idx = self.shard_index(bytes);
+        self.ensure_shard_map(idx).insert(key, row);
     }
 }
 
@@ -444,7 +602,7 @@ mod tests {
         assert_eq!(idx.get_encoded(&bytes), Some(0));
         assert_eq!(idx.get_encoded(&[]), None);
         let borrowed: &[u8] = &bytes;
-        assert_eq!(idx.map.get(borrowed), Some(&0));
+        assert_eq!(idx.get_encoded(borrowed), Some(0));
         let _: &[u8] = k.borrow();
     }
 
@@ -486,7 +644,7 @@ mod tests {
             assert_eq!(idx.get(&key).unwrap(), Some(i));
         }
         // injected corruption is detected
-        idx.map.insert(EncodedKey::from_slice(b"junk"), 0);
+        idx.inject_raw(b"junk", 0);
         assert!(idx
             .check_invariants(&store, schema.primary_key_columns())
             .is_err());

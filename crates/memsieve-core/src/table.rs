@@ -87,6 +87,12 @@ pub enum UpsertOutcome {
     Updated(RowId),
 }
 
+/// Batches whose operation count exceeds this fraction of live rows fall back
+/// to a full deep clone instead of copy-on-write update (issue #15).
+pub const FULL_CLONE_THRESHOLD_NUMERATOR: usize = 1;
+/// Denominator of the full-clone fallback threshold (1/4 of live rows).
+pub const FULL_CLONE_THRESHOLD_DENOMINATOR: usize = 4;
+
 /// In-memory table: columnar store plus (incrementally maintained) indexes.
 #[derive(Debug, Clone)]
 pub struct Table {
@@ -443,6 +449,27 @@ impl Table {
         result.map(|_| stats)
     }
 
+    /// Applies `batch` to a copy-on-write clone of this table and returns the
+    /// new table plus stats, without mutating `self`.
+    ///
+    /// Small sparse batches clone only the touched column chunks and index
+    /// shards (`Arc::make_mut`); when the batch touches more than
+    /// [`FULL_CLONE_THRESHOLD_NUMERATOR`]/[`FULL_CLONE_THRESHOLD_DENOMINATOR`]
+    /// of live rows the fallback path takes a full deep clone up front.
+    /// Errors discard the partially modified clone, so `self` is untouched.
+    pub fn apply_batch_cow(&self, batch: &WriteBatch) -> Result<(Table, ApplyStats), TableError> {
+        let live = self.live_count();
+        let fallback = batch.len().saturating_mul(FULL_CLONE_THRESHOLD_DENOMINATOR)
+            > live.saturating_mul(FULL_CLONE_THRESHOLD_NUMERATOR);
+        let mut next = if fallback {
+            self.deep_clone()
+        } else {
+            self.clone()
+        };
+        let stats = next.apply_batch(batch)?;
+        Ok((next, stats))
+    }
+
     /// Returns a copy of all values of a live row.
     pub fn get_row(&self, row: RowId) -> Result<Vec<Value>, StoreError> {
         self.store.get_row(row)
@@ -458,7 +485,8 @@ impl Table {
         self.store.get_value_checked(row, col)
     }
 
-    /// Approximate heap usage in bytes.
+    /// Approximate logical heap usage in bytes (all storage, indexes and
+    /// bitmaps; chunks shared with other snapshots are counted in full).
     pub fn memory_usage(&self) -> usize {
         self.store.memory_usage()
             + self.primary.memory_usage()
@@ -467,12 +495,42 @@ impl Table {
                 .iter()
                 .map(ClusterIndex::memory_usage)
                 .sum::<usize>()
+            + self
+                .bitmaps
+                .iter()
+                .map(BitmapIndex::memory_usage)
+                .sum::<usize>()
+            + std::mem::size_of::<Self>()
     }
 
     /// Heap bytes exclusively owned by this table, excluding storage and
     /// index chunks shared copy-on-write with other snapshots.
     pub fn unique_memory_usage(&self) -> usize {
-        self.memory_usage()
+        self.store.unique_memory_usage()
+            + self.primary.unique_memory_usage()
+            + self
+                .clusters
+                .iter()
+                .map(ClusterIndex::unique_memory_usage)
+                .sum::<usize>()
+            + self
+                .bitmaps
+                .iter()
+                .map(BitmapIndex::unique_memory_usage)
+                .sum::<usize>()
+            + std::mem::size_of::<Self>()
+    }
+
+    /// Deep copy that unshares every chunk and index shard so mutating the
+    /// copy allocates no copy-on-write churn.
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            schema: Arc::clone(&self.schema),
+            store: self.store.deep_clone(),
+            primary: self.primary.deep_clone(),
+            clusters: self.clusters.iter().map(ClusterIndex::deep_clone).collect(),
+            bitmaps: self.bitmaps.iter().map(BitmapIndex::deep_clone).collect(),
+        }
     }
 
     /// Verifies store and index invariants.

@@ -385,8 +385,7 @@ impl Engine {
             .tables
             .get(table)
             .ok_or_else(|| EngineError::TableNotFound(table.to_string()))?;
-        let mut next_table = snapshot.table().clone();
-        let stats = next_table.apply_batch(&batch)?;
+        let (next_table, stats) = snapshot.table().apply_batch_cow(&batch)?;
         let mut next = (*current).clone().bump();
         next.tables
             .insert(table.to_string(), Arc::new(TableSnapshot::new(next_table)));

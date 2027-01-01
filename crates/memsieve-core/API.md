@@ -221,3 +221,53 @@ FFI/Go tests can reuse the same NDJSON files and expected responses.
   automatically once the last reader drops.
 - `Engine::apply_batch` writes no new tag strings; `Tag32` values in batches
   are dictionary ids.
+
+## Structural sharing for incremental updates (issue #15)
+
+Snapshot cloning and `Engine::apply_batch` are copy-on-write:
+
+- **Chunked columns** (`ColumnData`): each column is a `Vec<Arc<Chunk>>` of
+  leaf chunks of `LEAF_CHUNK_SIZE = 64` rows (the coarse `CHUNK_SIZE = 8192`
+  remains the documented structural-sharing boundary / `row_chunk` helper).
+  `Table::clone` copies only chunk pointers; `set`/`push` clone at most the
+  touched leaf chunk via `Arc::make_mut`. The row-store liveness `Bitset` and
+  primary/key index shard vectors are also copy-on-write.
+- **PrimaryIndex**: sharded hash map (`Vec<Arc<HashMap>>`) by a deterministic
+  key hash; shard count grows automatically to keep ~32 entries per shard.
+  `get`/`insert`/`erase` touch one shard; cloning is O(1) for the shard
+  vector, updates clone only touched shard maps.
+- **ClusterIndex**: persistent chunked sorted arrays (leaf 16, fixed-width
+  key buffers — no per-key allocations) sharded by hash of the encoded
+  hash-key prefix so `seek_group`/`range` still touch one shard. Updates copy
+  only touched leaf chunks (no BTreeMap/BTreeSet deep clones).
+- **BitmapIndex**: each value maps to a copy-on-write `Posting` — an
+  immutable `Arc<RoaringBitmap>` base plus a small `added`/`removed` delta
+  (`DeltaPosting`). Modifying a shared posting records only the delta; the
+  merged bitmap is materialized lazily (`OnceLock`) on the first query that
+  needs `&RoaringBitmap`, and deltas compact into a fresh base when large.
+  Range queries and range estimates union/sum the matching distinct values'
+  postings directly (the separate sorted row array was removed, improving
+  both update allocation and range latency). The `dirty` flag and
+  `rebuild_sorted` remain for API compatibility (`rebuild_sorted` simply
+  clears the flag). Measured footprint for 1M rows / 10k distinct values:
+  ~4.9 MiB (was ~20.2 MiB with the sorted array).
+- **Fallback**: `Table::apply_batch_cow` uses copy-on-write for sparse
+  batches and falls back to `Table::deep_clone()` (all chunks/shards/posting
+  bases unshared) when `batch.len() * 4 > live_rows` (i.e. > 25% of live rows
+  touched). `Engine::apply_batch` calls `apply_batch_cow`; errors still leave
+  the published snapshot untouched.
+- **Memory accounting**: `memory_usage()` reports logical bytes (shared
+  chunks counted in full); `unique_memory_usage()` reports bytes exclusively
+  owned by this snapshot (unshared `Arc` chunks/shards/posting bases plus
+  private metadata); `shared_memory_usage = memory_usage -
+  unique_memory_usage`. `EngineStats` exposes all three; after the last stale
+  reader drops they converge (`shared == 0`).
+- **Measurements** (debug build, `tests/alloc_sharing.rs`, global allocator):
+  1M-row `items` table (`memory_usage` 163,460,130 B / 155 MiB), updating
+  1,000 random rows allocated 5,612,861 B / 5,481 KiB in 33,409 allocations
+  = **3.43% of table size** (target ≤ 5%). Read-path latency in release vs
+  baseline 0138c78 (1M rows, 100 iterations, p50): `eq` on bitmap column
+  5.54 µs vs 5.46 µs (+1.5%), `IN` 77.7 µs vs 77.9 µs (-0.3%), bitmap range
+  1.02 ms vs 7.49 ms (-86%, maps-based union), primary lookup 458 ns vs
+  459 ns, cluster composite lookup 5.79 µs vs 6.79 µs (-15%), residual scan
+  454 µs vs 528 µs (-14%) — no regression >5%.

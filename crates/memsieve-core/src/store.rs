@@ -67,10 +67,10 @@ pub enum StoreError {
     TooManyRows,
 }
 
-/// Dense liveness bitmap over row slots.
+/// Dense liveness bitmap over row slots with copy-on-write word storage.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bitset {
-    words: Vec<u64>,
+    words: Arc<Vec<u64>>,
     bit_len: usize,
 }
 
@@ -83,10 +83,16 @@ impl Bitset {
     /// Sets bit `index`, growing as necessary.
     pub fn insert(&mut self, index: u32) {
         let word = (index as usize) / 64;
-        if word >= self.words.len() {
-            self.words.resize(word + 1, 0);
+        let mask = 1u64 << (index % 64);
+        if word < self.words.len() && (self.words[word] & mask) != 0 {
+            self.bit_len = self.bit_len.max(index as usize + 1);
+            return;
         }
-        self.words[word] |= 1u64 << (index % 64);
+        let words = Arc::make_mut(&mut self.words);
+        if word >= words.len() {
+            words.resize(word + 1, 0);
+        }
+        words[word] |= mask;
         self.bit_len = self.bit_len.max(index as usize + 1);
     }
 
@@ -97,9 +103,11 @@ impl Bitset {
             return false;
         }
         let mask = 1u64 << (index % 64);
-        let was = self.words[word] & mask != 0;
-        self.words[word] &= !mask;
-        was
+        if (self.words[word] & mask) == 0 {
+            return false;
+        }
+        Arc::make_mut(&mut self.words)[word] &= !mask;
+        true
     }
 
     /// Tests bit `index`.
@@ -121,6 +129,7 @@ impl Bitset {
 
     /// Iterates set bits in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = RowId> + '_ {
+        let words: &[u64] = &self.words;
         let mut word_idx = 0usize;
         let mut word = 0u64;
         let mut base = 0usize;
@@ -130,11 +139,11 @@ impl Bitset {
                 word &= word - 1;
                 return Some((base + tz as usize) as RowId);
             }
-            if word_idx >= self.words.len() {
+            if word_idx >= words.len() {
                 return None;
             }
             base = word_idx * 64;
-            word = self.words[word_idx];
+            word = words[word_idx];
             word_idx += 1;
         })
     }
@@ -143,14 +152,33 @@ impl Bitset {
     pub fn memory_usage(&self) -> usize {
         self.words.capacity() * std::mem::size_of::<u64>()
     }
+
+    /// Heap bytes exclusively owned by this bitset (unshared word buffer).
+    pub fn unique_memory_usage(&self) -> usize {
+        if Arc::strong_count(&self.words) == 1 {
+            self.memory_usage()
+        } else {
+            0
+        }
+    }
+
+    /// Forces the word buffer to be uniquely owned.
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            words: Arc::new((*self.words).clone()),
+            bit_len: self.bit_len,
+        }
+    }
 }
 
 /// Columnar row store.
 ///
 /// Row ids are dense `u32` slots. Deleted slots are pushed onto a LIFO free
-/// list and reused by the next insert. Each snapshot owns an independent
-/// `RowStore` clone (v1), so a recycled id is only ever reused in a newer
-/// snapshot and an older snapshot keeps observing the old row.
+/// list and reused by the next insert. Columns are stored as copy-on-write
+/// leaf chunks (`Vec<Arc<Chunk>>`, see [`crate::column::ColumnData`]) and the
+/// liveness bitmap is copy-on-write as well, so cloning a store shares all
+/// untouched chunks and a recycled id is only ever reused in a newer snapshot;
+/// an older snapshot keeps observing the old row.
 #[derive(Debug, Clone)]
 pub struct RowStore {
     schema: Arc<TableSchema>,
@@ -372,6 +400,30 @@ impl RowStore {
         cols + self.alive.memory_usage()
             + self.free.capacity() * std::mem::size_of::<RowId>()
             + std::mem::size_of::<Self>()
+    }
+
+    /// Heap bytes exclusively owned by this store (unshared column chunks and
+    /// bitset words plus private metadata).
+    pub fn unique_memory_usage(&self) -> usize {
+        let cols: usize = self
+            .columns
+            .iter()
+            .map(ColumnData::unique_memory_usage)
+            .sum();
+        cols + self.alive.unique_memory_usage()
+            + self.free.capacity() * std::mem::size_of::<RowId>()
+            + std::mem::size_of::<Self>()
+    }
+
+    /// Deep copy that unshares every column chunk and the liveness bitset.
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            schema: Arc::clone(&self.schema),
+            columns: self.columns.iter().map(ColumnData::deep_clone).collect(),
+            alive: self.alive.deep_clone(),
+            free: self.free.clone(),
+            live: self.live,
+        }
     }
 
     /// Verifies internal consistency; returns a description of the first

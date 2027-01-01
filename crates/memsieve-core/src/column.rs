@@ -1,115 +1,111 @@
-//! Typed column storage (`SoA`).
+//! Typed column storage (`SoA`) with copy-on-write leaf chunks.
+//!
+//! Columns are stored as a vector of immutable leaf chunks
+//! (`Vec<Arc<Chunk>>`). Cloning a [`ColumnData`] copies only the small vector
+//! of chunk pointers; mutating a row clones just the touched leaf chunk
+//! (`Arc::make_mut`), so an incremental batch over a large table allocates
+//! memory proportional to the touched chunks rather than the whole column.
 
 use crate::schema::ColumnType;
-use crate::store::StoreError;
+use crate::store::{StoreError, CHUNK_SIZE};
 use crate::value::{Value, ValueRef};
+use std::sync::Arc;
 
-/// Contiguous typed storage for one column.
+/// Rows per copy-on-write leaf chunk.
 ///
-/// Columns are stored flat in v1; [`crate::store::CHUNK_SIZE`] documents the
-/// row-chunk boundary that structural sharing (issue #15) will use without
-/// changing this public API.
+/// The coarse [`CHUNK_SIZE`] (`8192`) remains the documented structural-sharing
+/// boundary (`row_chunk` helpers); columns use smaller leaves so that sparse
+/// random updates copy only a small fraction of a coarse chunk.
+pub const LEAF_CHUNK_SIZE: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
-pub enum ColumnData {
-    /// 32-bit unsigned integers.
+enum Chunk {
     U32(Vec<u32>),
-    /// 64-bit unsigned integers.
     U64(Vec<u64>),
-    /// 64-bit signed integers.
     I64(Vec<i64>),
-    /// 64-bit floats.
     F64(Vec<f64>),
-    /// Booleans.
     Bool(Vec<bool>),
-    /// Interned string ids.
     Tag32(Vec<u32>),
 }
 
-impl ColumnData {
-    /// Creates an empty column of the given type.
-    pub fn new(ty: ColumnType) -> Self {
+impl Chunk {
+    fn new(ty: ColumnType) -> Self {
         match ty {
-            ColumnType::U32 => ColumnData::U32(Vec::new()),
-            ColumnType::U64 => ColumnData::U64(Vec::new()),
-            ColumnType::I64 => ColumnData::I64(Vec::new()),
-            ColumnType::F64 => ColumnData::F64(Vec::new()),
-            ColumnType::Bool => ColumnData::Bool(Vec::new()),
-            ColumnType::Tag32 => ColumnData::Tag32(Vec::new()),
+            ColumnType::U32 => Chunk::U32(Vec::with_capacity(LEAF_CHUNK_SIZE)),
+            ColumnType::U64 => Chunk::U64(Vec::with_capacity(LEAF_CHUNK_SIZE)),
+            ColumnType::I64 => Chunk::I64(Vec::with_capacity(LEAF_CHUNK_SIZE)),
+            ColumnType::F64 => Chunk::F64(Vec::with_capacity(LEAF_CHUNK_SIZE)),
+            ColumnType::Bool => Chunk::Bool(Vec::with_capacity(LEAF_CHUNK_SIZE)),
+            ColumnType::Tag32 => Chunk::Tag32(Vec::with_capacity(LEAF_CHUNK_SIZE)),
         }
     }
 
-    /// Column type.
-    pub fn ty(&self) -> ColumnType {
+    fn with_capacity(ty: ColumnType, cap: usize) -> Self {
+        match ty {
+            ColumnType::U32 => Chunk::U32(Vec::with_capacity(cap)),
+            ColumnType::U64 => Chunk::U64(Vec::with_capacity(cap)),
+            ColumnType::I64 => Chunk::I64(Vec::with_capacity(cap)),
+            ColumnType::F64 => Chunk::F64(Vec::with_capacity(cap)),
+            ColumnType::Bool => Chunk::Bool(Vec::with_capacity(cap)),
+            ColumnType::Tag32 => Chunk::Tag32(Vec::with_capacity(cap)),
+        }
+    }
+
+    fn ty(&self) -> ColumnType {
         match self {
-            ColumnData::U32(_) => ColumnType::U32,
-            ColumnData::U64(_) => ColumnType::U64,
-            ColumnData::I64(_) => ColumnType::I64,
-            ColumnData::F64(_) => ColumnType::F64,
-            ColumnData::Bool(_) => ColumnType::Bool,
-            ColumnData::Tag32(_) => ColumnType::Tag32,
+            Chunk::U32(_) => ColumnType::U32,
+            Chunk::U64(_) => ColumnType::U64,
+            Chunk::I64(_) => ColumnType::I64,
+            Chunk::F64(_) => ColumnType::F64,
+            Chunk::Bool(_) => ColumnType::Bool,
+            Chunk::Tag32(_) => ColumnType::Tag32,
         }
     }
 
-    /// Size in bytes of one stored element.
-    pub fn element_size(&self) -> usize {
+    fn len(&self) -> usize {
         match self {
-            ColumnData::U32(_) | ColumnData::Tag32(_) => 4,
-            ColumnData::U64(_) | ColumnData::I64(_) | ColumnData::F64(_) => 8,
-            ColumnData::Bool(_) => 1,
+            Chunk::U32(v) | Chunk::Tag32(v) => v.len(),
+            Chunk::U64(v) => v.len(),
+            Chunk::I64(v) => v.len(),
+            Chunk::F64(v) => v.len(),
+            Chunk::Bool(v) => v.len(),
         }
     }
 
-    /// Number of rows (including dead slots) stored.
-    pub fn len(&self) -> usize {
+    fn capacity(&self) -> usize {
         match self {
-            ColumnData::U32(v) | ColumnData::Tag32(v) => v.len(),
-            ColumnData::U64(v) => v.len(),
-            ColumnData::I64(v) => v.len(),
-            ColumnData::F64(v) => v.len(),
-            ColumnData::Bool(v) => v.len(),
+            Chunk::U32(v) | Chunk::Tag32(v) => v.capacity(),
+            Chunk::U64(v) => v.capacity(),
+            Chunk::I64(v) => v.capacity(),
+            Chunk::F64(v) => v.capacity(),
+            Chunk::Bool(v) => v.capacity(),
         }
     }
 
-    /// True when the column has no rows.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Reserves capacity for at least `additional` more rows.
-    pub fn reserve(&mut self, additional: usize) {
+    fn element_size(&self) -> usize {
         match self {
-            ColumnData::U32(v) | ColumnData::Tag32(v) => v.reserve(additional),
-            ColumnData::U64(v) => v.reserve(additional),
-            ColumnData::I64(v) => v.reserve(additional),
-            ColumnData::F64(v) => v.reserve(additional),
-            ColumnData::Bool(v) => v.reserve(additional),
+            Chunk::U32(_) | Chunk::Tag32(_) => 4,
+            Chunk::U64(_) | Chunk::I64(_) | Chunk::F64(_) => 8,
+            Chunk::Bool(_) => 1,
         }
     }
 
-    /// Removes all rows, keeping capacity and type.
-    pub fn clear(&mut self) {
-        match self {
-            ColumnData::U32(v) | ColumnData::Tag32(v) => v.clear(),
-            ColumnData::U64(v) => v.clear(),
-            ColumnData::I64(v) => v.clear(),
-            ColumnData::F64(v) => v.clear(),
-            ColumnData::Bool(v) => v.clear(),
-        }
+    fn memory_usage(&self) -> usize {
+        self.capacity() * self.element_size()
     }
 
-    /// Appends one value, checking its type.
-    pub fn push(&mut self, value: Value) -> Result<(), StoreError> {
+    fn push(&mut self, value: Value) -> Result<(), StoreError> {
         match (self, value) {
-            (ColumnData::U32(v), Value::U32(x)) => v.push(x),
-            (ColumnData::U64(v), Value::U64(x)) => v.push(x),
-            (ColumnData::I64(v), Value::I64(x)) => v.push(x),
-            (ColumnData::F64(v), Value::F64(x)) => v.push(x),
-            (ColumnData::Bool(v), Value::Bool(x)) => v.push(x),
-            (ColumnData::Tag32(v), Value::Tag32(x)) => v.push(x),
-            (col, value) => {
+            (Chunk::U32(v), Value::U32(x)) => v.push(x),
+            (Chunk::U64(v), Value::U64(x)) => v.push(x),
+            (Chunk::I64(v), Value::I64(x)) => v.push(x),
+            (Chunk::F64(v), Value::F64(x)) => v.push(x),
+            (Chunk::Bool(v), Value::Bool(x)) => v.push(x),
+            (Chunk::Tag32(v), Value::Tag32(x)) => v.push(x),
+            (chunk, value) => {
                 return Err(StoreError::TypeMismatch {
                     col: usize::MAX,
-                    expected: col.ty(),
+                    expected: chunk.ty(),
                     got: value.ty(),
                 })
             }
@@ -117,11 +113,10 @@ impl ColumnData {
         Ok(())
     }
 
-    /// Overwrites the value at `row`, checking its type and bounds.
-    pub fn set(&mut self, row: usize, value: Value) -> Result<(), StoreError> {
+    fn set(&mut self, offset: usize, value: Value) -> Result<(), StoreError> {
         let ty = self.ty();
-        if row >= self.len() {
-            return Err(StoreError::RowOutOfRange(row as u32));
+        if offset >= self.len() {
+            return Err(StoreError::RowOutOfRange(offset as u32));
         }
         if value.ty() != ty {
             return Err(StoreError::TypeMismatch {
@@ -131,53 +126,242 @@ impl ColumnData {
             });
         }
         match (self, value) {
-            (ColumnData::U32(v), Value::U32(x)) => v[row] = x,
-            (ColumnData::U64(v), Value::U64(x)) => v[row] = x,
-            (ColumnData::I64(v), Value::I64(x)) => v[row] = x,
-            (ColumnData::F64(v), Value::F64(x)) => v[row] = x,
-            (ColumnData::Bool(v), Value::Bool(x)) => v[row] = x,
-            (ColumnData::Tag32(v), Value::Tag32(x)) => v[row] = x,
+            (Chunk::U32(v), Value::U32(x)) => v[offset] = x,
+            (Chunk::U64(v), Value::U64(x)) => v[offset] = x,
+            (Chunk::I64(v), Value::I64(x)) => v[offset] = x,
+            (Chunk::F64(v), Value::F64(x)) => v[offset] = x,
+            (Chunk::Bool(v), Value::Bool(x)) => v[offset] = x,
+            (Chunk::Tag32(v), Value::Tag32(x)) => v[offset] = x,
             _ => unreachable!("type checked above"),
         }
         Ok(())
     }
 
+    fn get(&self, offset: usize) -> Option<Value> {
+        match self {
+            Chunk::U32(v) => v.get(offset).map(|&x| Value::U32(x)),
+            Chunk::U64(v) => v.get(offset).map(|&x| Value::U64(x)),
+            Chunk::I64(v) => v.get(offset).map(|&x| Value::I64(x)),
+            Chunk::F64(v) => v.get(offset).map(|&x| Value::F64(x)),
+            Chunk::Bool(v) => v.get(offset).map(|&x| Value::Bool(x)),
+            Chunk::Tag32(v) => v.get(offset).map(|&x| Value::Tag32(x)),
+        }
+    }
+
+    fn get_ref(&self, offset: usize) -> ValueRef<'_> {
+        match self {
+            Chunk::U32(v) => v.get(offset).map_or(ValueRef::Null, |&x| ValueRef::U32(x)),
+            Chunk::U64(v) => v.get(offset).map_or(ValueRef::Null, |&x| ValueRef::U64(x)),
+            Chunk::I64(v) => v.get(offset).map_or(ValueRef::Null, |&x| ValueRef::I64(x)),
+            Chunk::F64(v) => v.get(offset).map_or(ValueRef::Null, |&x| ValueRef::F64(x)),
+            Chunk::Bool(v) => v.get(offset).map_or(ValueRef::Null, |&x| ValueRef::Bool(x)),
+            Chunk::Tag32(v) => v
+                .get(offset)
+                .map_or(ValueRef::Null, |&x| ValueRef::Tag32(x)),
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        match self {
+            Chunk::U32(v) | Chunk::Tag32(v) => v.reserve(additional),
+            Chunk::U64(v) => v.reserve(additional),
+            Chunk::I64(v) => v.reserve(additional),
+            Chunk::F64(v) => v.reserve(additional),
+            Chunk::Bool(v) => v.reserve(additional),
+        }
+    }
+}
+
+/// Chunked copy-on-write storage for one column.
+///
+/// Leaf chunks hold up to [`LEAF_CHUNK_SIZE`] values; every non-last chunk is
+/// full. Cloning shares all chunks; `set`/`push` copy only the touched chunk
+/// via `Arc::make_mut`.
+#[derive(Debug, PartialEq)]
+pub struct ColumnData {
+    ty: ColumnType,
+    chunks: Vec<Arc<Chunk>>,
+    len: usize,
+}
+
+impl Clone for ColumnData {
+    fn clone(&self) -> Self {
+        let mut chunks = Vec::with_capacity(self.chunks.len() + 4);
+        chunks.extend(self.chunks.iter().cloned());
+        Self {
+            ty: self.ty,
+            chunks,
+            len: self.len,
+        }
+    }
+}
+
+impl ColumnData {
+    /// Creates an empty column of the given type.
+    pub fn new(ty: ColumnType) -> Self {
+        Self {
+            ty,
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Column type.
+    pub fn ty(&self) -> ColumnType {
+        self.ty
+    }
+
+    /// Size in bytes of one stored element.
+    pub fn element_size(&self) -> usize {
+        match self.ty {
+            ColumnType::U32 | ColumnType::Tag32 => 4,
+            ColumnType::U64 | ColumnType::I64 | ColumnType::F64 => 8,
+            ColumnType::Bool => 1,
+        }
+    }
+
+    /// Number of rows (including dead slots) stored.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True when the column has no rows.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Number of leaf chunks currently held.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Number of leaf chunks shared with another snapshot (`Arc` strong count
+    /// greater than one).
+    pub fn shared_chunk_count(&self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|c| Arc::strong_count(c) > 1)
+            .count()
+    }
+
+    /// Reserves capacity for at least `additional` more rows.
+    pub fn reserve(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        if self.chunks.is_empty() {
+            let cap = additional.max(LEAF_CHUNK_SIZE);
+            self.chunks
+                .push(Arc::new(Chunk::with_capacity(self.ty, cap)));
+            return;
+        }
+        let last = self.chunks.len() - 1;
+        Arc::make_mut(&mut self.chunks[last]).reserve(additional);
+    }
+
+    /// Removes all rows, keeping type.
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.len = 0;
+    }
+
+    /// Appends one value, checking its type.
+    pub fn push(&mut self, value: Value) -> Result<(), StoreError> {
+        if value.ty() != self.ty {
+            return Err(StoreError::TypeMismatch {
+                col: usize::MAX,
+                expected: self.ty,
+                got: value.ty(),
+            });
+        }
+        let need_new_chunk = self
+            .chunks
+            .last()
+            .is_none_or(|c| c.len() >= LEAF_CHUNK_SIZE);
+        if need_new_chunk {
+            let mut chunk = Chunk::new(self.ty);
+            chunk.push(value)?;
+            self.chunks.push(Arc::new(chunk));
+        } else {
+            let last = self.chunks.len() - 1;
+            Arc::make_mut(&mut self.chunks[last]).push(value)?;
+        }
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Overwrites the value at `row`, checking its type and bounds.
+    pub fn set(&mut self, row: usize, value: Value) -> Result<(), StoreError> {
+        if row >= self.len {
+            return Err(StoreError::RowOutOfRange(row as u32));
+        }
+        if value.ty() != self.ty {
+            return Err(StoreError::TypeMismatch {
+                col: usize::MAX,
+                expected: self.ty,
+                got: value.ty(),
+            });
+        }
+        let ci = row / LEAF_CHUNK_SIZE;
+        let offset = row % LEAF_CHUNK_SIZE;
+        let chunk = self
+            .chunks
+            .get_mut(ci)
+            .ok_or(StoreError::RowOutOfRange(row as u32))?;
+        Arc::make_mut(chunk).set(offset, value)
+    }
+
     /// Returns the value at `row`, if in range.
     pub fn get(&self, row: usize) -> Option<Value> {
-        match self {
-            ColumnData::U32(v) => v.get(row).map(|&x| Value::U32(x)),
-            ColumnData::U64(v) => v.get(row).map(|&x| Value::U64(x)),
-            ColumnData::I64(v) => v.get(row).map(|&x| Value::I64(x)),
-            ColumnData::F64(v) => v.get(row).map(|&x| Value::F64(x)),
-            ColumnData::Bool(v) => v.get(row).map(|&x| Value::Bool(x)),
-            ColumnData::Tag32(v) => v.get(row).map(|&x| Value::Tag32(x)),
-        }
+        let ci = row / LEAF_CHUNK_SIZE;
+        let offset = row % LEAF_CHUNK_SIZE;
+        self.chunks.get(ci).and_then(|c| c.get(offset))
     }
 
     /// Returns a non-allocating view of the value at `row`.
     pub fn get_ref(&self, row: usize) -> ValueRef<'_> {
-        match self {
-            ColumnData::U32(v) => v.get(row).map_or(ValueRef::Null, |&x| ValueRef::U32(x)),
-            ColumnData::U64(v) => v.get(row).map_or(ValueRef::Null, |&x| ValueRef::U64(x)),
-            ColumnData::I64(v) => v.get(row).map_or(ValueRef::Null, |&x| ValueRef::I64(x)),
-            ColumnData::F64(v) => v.get(row).map_or(ValueRef::Null, |&x| ValueRef::F64(x)),
-            ColumnData::Bool(v) => v.get(row).map_or(ValueRef::Null, |&x| ValueRef::Bool(x)),
-            ColumnData::Tag32(v) => v.get(row).map_or(ValueRef::Null, |&x| ValueRef::Tag32(x)),
-        }
+        let ci = row / LEAF_CHUNK_SIZE;
+        let offset = row % LEAF_CHUNK_SIZE;
+        self.chunks
+            .get(ci)
+            .map_or(ValueRef::Null, |c| c.get_ref(offset))
     }
 
-    /// Heap memory attributed to this column.
+    /// Logical heap memory attributed to this column (all chunks plus the
+    /// chunk-pointer vector), counting shared chunks in full.
     pub fn memory_usage(&self) -> usize {
-        let cap = match self {
-            ColumnData::U32(v) | ColumnData::Tag32(v) => v.capacity(),
-            ColumnData::U64(v) => v.capacity(),
-            ColumnData::I64(v) => v.capacity(),
-            ColumnData::F64(v) => v.capacity(),
-            ColumnData::Bool(v) => v.capacity(),
-        };
-        cap * self.element_size()
+        let chunks: usize = self.chunks.iter().map(|c| c.memory_usage()).sum();
+        chunks + self.chunks.capacity() * std::mem::size_of::<Arc<Chunk>>()
+    }
+
+    /// Heap bytes exclusively owned by this column instance: unshared chunks
+    /// plus its private chunk-pointer vector.
+    pub fn unique_memory_usage(&self) -> usize {
+        let chunks: usize = self
+            .chunks
+            .iter()
+            .filter(|c| Arc::strong_count(c) == 1)
+            .map(|c| c.memory_usage())
+            .sum();
+        chunks + self.chunks.capacity() * std::mem::size_of::<Arc<Chunk>>()
+    }
+
+    /// Forces every leaf chunk to be uniquely owned (copy-on-write barrier).
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            ty: self.ty,
+            chunks: self
+                .chunks
+                .iter()
+                .map(|c| Arc::new((**c).clone()))
+                .collect(),
+            len: self.len,
+        }
     }
 }
+
+// Keep the coarse chunk size referenced from this module's docs/tests.
+const _: () = assert!(CHUNK_SIZE > LEAF_CHUNK_SIZE);
 
 #[cfg(test)]
 mod tests {
@@ -265,5 +449,47 @@ mod tests {
         c.clear();
         assert_eq!(c.len(), 0);
         assert_eq!(c.ty(), ColumnType::Tag32);
+    }
+
+    #[test]
+    fn chunked_storage_spans_leaf_boundaries() {
+        let mut c = ColumnData::new(ColumnType::U64);
+        for i in 0..(LEAF_CHUNK_SIZE as u64 * 3 + 5) {
+            c.push(Value::U64(i)).unwrap();
+        }
+        let n = LEAF_CHUNK_SIZE * 3 + 5;
+        assert_eq!(c.len(), n);
+        assert_eq!(c.chunk_count(), 4);
+        for i in 0..n {
+            assert_eq!(c.get(i), Some(Value::U64(i as u64)));
+        }
+        c.set(LEAF_CHUNK_SIZE * 2 - 1, Value::U64(42)).unwrap();
+        assert_eq!(
+            c.get(LEAF_CHUNK_SIZE * 2 - 2),
+            Some(Value::U64((LEAF_CHUNK_SIZE * 2 - 2) as u64))
+        );
+        assert_eq!(c.get(LEAF_CHUNK_SIZE * 2 - 1), Some(Value::U64(42)));
+        assert_eq!(
+            c.get(LEAF_CHUNK_SIZE * 2),
+            Some(Value::U64((LEAF_CHUNK_SIZE * 2) as u64))
+        );
+    }
+
+    #[test]
+    fn clone_shares_chunks_until_mutated() {
+        let mut c = ColumnData::new(ColumnType::U64);
+        for i in 0..(LEAF_CHUNK_SIZE as u64 * 4) {
+            c.push(Value::U64(i)).unwrap();
+        }
+        let mut d = c.clone();
+        assert_eq!(c.shared_chunk_count(), 4);
+        assert!(d.unique_memory_usage() < d.memory_usage());
+        d.set(LEAF_CHUNK_SIZE + 3, Value::U64(12345)).unwrap();
+        assert_eq!(d.shared_chunk_count(), 3);
+        assert_eq!(
+            c.get(LEAF_CHUNK_SIZE + 3),
+            Some(Value::U64((LEAF_CHUNK_SIZE + 3) as u64))
+        );
+        assert_eq!(d.get(LEAF_CHUNK_SIZE + 3), Some(Value::U64(12345)));
     }
 }

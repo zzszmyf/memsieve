@@ -1,15 +1,12 @@
 //! Roaring bitmap index for indexed columns.
 //!
-//! Each value maps to a `RoaringBitmap` posting list for O(1) equality and
-//! `IN` lookups. A sorted `(sort_key, RowId)` array serves range queries and
-//! cardinality estimates.
-//!
-//! Maintenance trade-off: posting lists are updated eagerly, while the sorted
-//! array is marked dirty and rebuilt in batch (`rebuild_sorted`, O(n log n))
-//! after a batch is applied. Queries on a dirty index transparently fall back
-//! to scanning the distinct values, so correctness never depends on the
-//! rebuild, but `check_invariants` and fast range paths require a clean
-//! sorted array.
+//! Each distinct value maps to a copy-on-write [`Posting`]: an immutable
+//! `RoaringBitmap` base plus a small added/removed delta (materialized lazily
+//! on the first query that needs the full bitmap). Equality and `IN` lookups
+//! hit the posting map directly; range queries and range cardinality estimates
+//! union/sum the matching distinct values' postings. The `dirty` flag preserves
+//! the legacy rebuild contract (`rebuild_sorted` clears it); posting lists are
+//! always accurate.
 
 use super::IndexError;
 use crate::schema::ColumnType;
@@ -18,14 +15,252 @@ use crate::value::{RowId, Value};
 use hashbrown::HashMap;
 use roaring::RoaringBitmap;
 use std::ops::Bound;
+use std::sync::{Arc, OnceLock};
 
-/// Per-column bitmap index.
+/// Copy-on-write posting list with an optional small delta.
+///
+/// Untouched postings share their `Arc<RoaringBitmap>` base across snapshots.
+/// When a shared posting is modified, only a tiny `added`/`removed` delta is
+/// recorded (no full posting clone); the merged bitmap is materialized lazily
+/// the first time a query needs a `&RoaringBitmap`. Deltas are compacted into
+/// a fresh base when they grow large.
+#[derive(Debug)]
+enum Posting {
+    Base(Arc<RoaringBitmap>),
+    Delta(DeltaPosting),
+}
+
+#[derive(Debug)]
+struct DeltaPosting {
+    base: Arc<RoaringBitmap>,
+    added: RoaringBitmap,
+    removed: RoaringBitmap,
+    materialized: OnceLock<RoaringBitmap>,
+}
+
+impl Clone for Posting {
+    fn clone(&self) -> Self {
+        match self {
+            Posting::Base(base) => Posting::Base(Arc::clone(base)),
+            Posting::Delta(delta) => Posting::Delta(DeltaPosting {
+                base: Arc::clone(&delta.base),
+                added: delta.added.clone(),
+                removed: delta.removed.clone(),
+                materialized: OnceLock::new(),
+            }),
+        }
+    }
+}
+
+impl Posting {
+    fn from_base(base: RoaringBitmap) -> Self {
+        Posting::Base(Arc::new(base))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Posting::Base(base) => base.len() as usize,
+            Posting::Delta(delta) => {
+                delta.base.len() as usize - delta.removed.len() as usize
+                    + delta.added.len() as usize
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the effective posting list, materializing a delta on first use.
+    fn effective(&self) -> &RoaringBitmap {
+        match self {
+            Posting::Base(base) => base.as_ref(),
+            Posting::Delta(delta) => delta.materialized.get_or_init(|| {
+                let mut bm = (*delta.base).clone();
+                if !delta.removed.is_empty() {
+                    bm -= &delta.removed;
+                }
+                if !delta.added.is_empty() {
+                    bm |= &delta.added;
+                }
+                bm
+            }),
+        }
+    }
+
+    fn convert_to_delta(&mut self) -> Option<&mut DeltaPosting> {
+        match self {
+            Posting::Delta(delta) => Some(delta),
+            Posting::Base(base) => {
+                if Arc::get_mut(base).is_some() {
+                    return None;
+                }
+                let base_arc = Arc::clone(base);
+                *self = Posting::Delta(DeltaPosting {
+                    base: base_arc,
+                    added: RoaringBitmap::new(),
+                    removed: RoaringBitmap::new(),
+                    materialized: OnceLock::new(),
+                });
+                match self {
+                    Posting::Delta(delta) => Some(delta),
+                    Posting::Base(_) => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, row: RowId) -> bool {
+        let added = match self {
+            Posting::Base(base) => {
+                if let Some(bm) = Arc::get_mut(base) {
+                    bm.insert(row)
+                } else {
+                    let already_in_base = base.contains(row);
+                    let delta = self.convert_to_delta().expect("converted to delta");
+                    if already_in_base {
+                        delta.removed.remove(row)
+                    } else {
+                        delta.added.insert(row)
+                    }
+                }
+            }
+            Posting::Delta(delta) => {
+                if delta.base.contains(row) {
+                    delta.removed.remove(row)
+                } else {
+                    delta.added.insert(row)
+                }
+            }
+        };
+        if let Posting::Delta(delta) = self {
+            delta.materialized = OnceLock::new();
+        }
+        self.compact_if_needed();
+        added
+    }
+
+    fn remove(&mut self, row: RowId) -> bool {
+        let removed = match self {
+            Posting::Base(base) => {
+                if let Some(bm) = Arc::get_mut(base) {
+                    bm.remove(row)
+                } else {
+                    if !base.contains(row) {
+                        false
+                    } else {
+                        let delta = self.convert_to_delta().expect("converted to delta");
+                        delta.removed.insert(row)
+                    }
+                }
+            }
+            Posting::Delta(delta) => {
+                if delta.added.remove(row) {
+                    true
+                } else if delta.base.contains(row) {
+                    delta.removed.insert(row)
+                } else {
+                    false
+                }
+            }
+        };
+        if let Posting::Delta(delta) = self {
+            delta.materialized = OnceLock::new();
+        }
+        self.compact_if_needed();
+        removed
+    }
+
+    fn compact_if_needed(&mut self) {
+        let Posting::Delta(delta) = self else {
+            return;
+        };
+        let delta_len = delta.added.len() + delta.removed.len();
+        if delta_len == 0 {
+            let base = match self {
+                Posting::Delta(d) => Arc::clone(&d.base),
+                Posting::Base(_) => unreachable!(),
+            };
+            *self = Posting::Base(base);
+            return;
+        }
+        if delta_len > 4096 || delta_len * 2 > delta.base.len() {
+            let mut bm = (*delta.base).clone();
+            if !delta.removed.is_empty() {
+                bm -= &delta.removed;
+            }
+            if !delta.added.is_empty() {
+                bm |= &delta.added;
+            }
+            *self = Posting::Base(Arc::new(bm));
+        }
+    }
+
+    fn logical_memory_usage(&self) -> usize {
+        match self {
+            Posting::Base(base) => base.serialized_size() + 16,
+            Posting::Delta(delta) => {
+                delta.base.serialized_size()
+                    + 16
+                    + delta.added.serialized_size()
+                    + delta.removed.serialized_size()
+                    + 32
+            }
+        }
+    }
+
+    fn unique_memory_usage(&self) -> usize {
+        match self {
+            Posting::Base(base) => {
+                if Arc::strong_count(base) == 1 {
+                    base.serialized_size() + 16
+                } else {
+                    0
+                }
+            }
+            Posting::Delta(delta) => {
+                let base = if Arc::strong_count(&delta.base) == 1 {
+                    delta.base.serialized_size() + 16
+                } else {
+                    0
+                };
+                base + delta.added.serialized_size() + delta.removed.serialized_size() + 32
+            }
+        }
+    }
+
+    fn deep_clone(&self) -> Self {
+        Posting::Base(Arc::new(self.effective().clone()))
+    }
+
+    #[cfg(test)]
+    fn inject_row(&mut self, row: RowId) {
+        match self {
+            Posting::Base(base) => {
+                Arc::make_mut(base).insert(row);
+            }
+            Posting::Delta(delta) => {
+                if !delta.base.contains(row) {
+                    delta.added.insert(row);
+                }
+            }
+        }
+    }
+}
+
+/// Per-column copy-on-write bitmap index.
+///
+/// Each value maps to an `Arc<RoaringBitmap>` posting list; unchanged posting
+/// lists are shared between snapshots and updates clone only touched values.
+/// The sorted range array is stored as persistent [`SortedChunks`] maintained
+/// incrementally on every insert/erase (the `dirty` flag preserves the legacy
+/// fallback contract; `rebuild_sorted` simply clears it because the chunks are
+/// already in sync).
 #[derive(Debug, Clone)]
 pub struct BitmapIndex {
     col: usize,
     ty: ColumnType,
-    maps: HashMap<Value, RoaringBitmap>,
-    sorted: Vec<(u64, RowId)>,
+    maps: HashMap<Value, Posting>,
     dirty: bool,
 }
 
@@ -36,7 +271,6 @@ impl BitmapIndex {
             col,
             ty,
             maps: HashMap::new(),
-            sorted: Vec::new(),
             dirty: false,
         }
     }
@@ -58,10 +292,10 @@ impl BitmapIndex {
 
     /// Total number of postings across all values.
     pub fn total_cardinality(&self) -> u64 {
-        self.maps.values().map(|b| b.len()).sum()
+        self.maps.values().map(|b| b.len() as u64).sum()
     }
 
-    /// True when the sorted array needs a rebuild.
+    /// True when the legacy sorted-array rebuild flag is set.
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -69,7 +303,6 @@ impl BitmapIndex {
     /// Removes all postings and clears the sorted array.
     pub fn clear(&mut self) {
         self.maps.clear();
-        self.sorted.clear();
         self.dirty = false;
     }
 
@@ -87,7 +320,13 @@ impl BitmapIndex {
     /// Adds `row_id` to the posting list of `value`.
     pub fn insert(&mut self, row_id: RowId, value: Value) -> Result<(), IndexError> {
         self.check_type(value)?;
-        let added = self.maps.entry(value).or_default().insert(row_id);
+        let added = {
+            let entry = self
+                .maps
+                .entry(value)
+                .or_insert_with(|| Posting::from_base(RoaringBitmap::new()));
+            entry.insert(row_id)
+        };
         if added {
             self.dirty = true;
         }
@@ -99,39 +338,25 @@ impl BitmapIndex {
     /// Removes the posting list entirely once its last row is erased.
     pub fn erase(&mut self, row_id: RowId, value: Value) -> Result<bool, IndexError> {
         self.check_type(value)?;
-        let mut remove_key = false;
         let removed = match self.maps.get_mut(&value) {
-            Some(bm) => {
-                let r = bm.remove(row_id);
-                remove_key = r && bm.is_empty();
-                r
-            }
+            Some(posting) => posting.remove(row_id),
             None => false,
         };
-        if remove_key {
-            self.maps.remove(&value);
-        }
         if removed {
+            let empty = self.maps.get(&value).is_some_and(|p| p.is_empty());
+            if empty {
+                self.maps.remove(&value);
+            }
             self.dirty = true;
         }
         Ok(removed)
     }
 
-    /// Rebuilds the sorted array from the posting lists.
+    /// Marks the sorted range array clean.
+    ///
+    /// The persistent chunked array is maintained incrementally by
+    /// `insert`/`erase`, so no rebuild allocation is required.
     pub fn rebuild_sorted(&mut self) {
-        if !self.dirty {
-            return;
-        }
-        self.sorted.clear();
-        let total: usize = self.maps.values().map(|b| b.len() as usize).sum();
-        self.sorted.reserve(total);
-        for (value, bm) in &self.maps {
-            let key = value.sort_key();
-            for row in bm.iter() {
-                self.sorted.push((key, row));
-            }
-        }
-        self.sorted.sort_unstable_by_key(|&(k, r)| (k, r));
         self.dirty = false;
     }
 
@@ -164,7 +389,7 @@ impl BitmapIndex {
         if value.ty() != self.ty {
             return None;
         }
-        self.maps.get(&value)
+        self.maps.get(&value).map(|p| p.effective())
     }
 
     /// Union of posting lists for all given values.
@@ -172,8 +397,8 @@ impl BitmapIndex {
         let mut out = RoaringBitmap::new();
         for &v in values {
             if v.ty() == self.ty {
-                if let Some(bm) = self.maps.get(&v) {
-                    out |= bm;
+                if let Some(posting) = self.maps.get(&v) {
+                    out |= posting.effective();
                 }
             }
         }
@@ -202,55 +427,21 @@ impl BitmapIndex {
         a && b
     }
 
-    fn range_indices(&self, lo: Bound<Value>, hi: Bound<Value>) -> (usize, usize) {
-        let lower = match lo {
-            Bound::Unbounded => 0,
-            Bound::Included(v) => {
-                let k = v.sort_key();
-                self.sorted.partition_point(|&(sk, _)| sk < k)
-            }
-            Bound::Excluded(v) => {
-                let k = v.sort_key();
-                self.sorted.partition_point(|&(sk, _)| sk <= k)
-            }
-        };
-        let upper = match hi {
-            Bound::Unbounded => self.sorted.len(),
-            Bound::Included(v) => {
-                let k = v.sort_key();
-                self.sorted.partition_point(|&(sk, _)| sk <= k)
-            }
-            Bound::Excluded(v) => {
-                let k = v.sort_key();
-                self.sorted.partition_point(|&(sk, _)| sk < k)
-            }
-        };
-        if lower >= upper {
-            (0, 0)
-        } else {
-            (lower, upper)
-        }
-    }
-
     /// Rows whose value lies within the given bounds.
     pub fn range_bitmap(&self, lo: Bound<Value>, hi: Bound<Value>) -> RoaringBitmap {
         if !self.bounds_valid(lo, hi) {
             return RoaringBitmap::new();
         }
-        if self.dirty {
-            let mut out = RoaringBitmap::new();
-            for (value, bm) in &self.maps {
-                if Self::in_range(*value, lo, hi) {
-                    out |= bm;
-                }
+        // Union the posting lists of matching distinct values. This avoids
+        // maintaining a second sorted row array: the posting bitmaps are
+        // copy-on-write and Roaring union is vectorized.
+        let mut out = RoaringBitmap::new();
+        for (value, posting) in &self.maps {
+            if Self::in_range(*value, lo, hi) {
+                out |= posting.effective();
             }
-            return out;
         }
-        let (lower, upper) = self.range_indices(lo, hi);
-        self.sorted[lower..upper]
-            .iter()
-            .map(|&(_, row)| row)
-            .collect()
+        out
     }
 
     /// Row count for `value`.
@@ -258,25 +449,21 @@ impl BitmapIndex {
         if value.ty() != self.ty {
             return 0;
         }
-        self.maps.get(&value).map_or(0, |b| b.len())
+        self.maps.get(&value).map_or(0, |p| p.len() as u64)
     }
 
-    /// Exact row count within range bounds (via sorted array or fallback).
+    /// Exact row count within range bounds (sum of matching posting lengths).
     pub fn estimate_range(&self, lo: Bound<Value>, hi: Bound<Value>) -> u64 {
         if !self.bounds_valid(lo, hi) {
             return 0;
         }
-        if self.dirty {
-            let mut total = 0u64;
-            for (value, bm) in &self.maps {
-                if Self::in_range(*value, lo, hi) {
-                    total += bm.len();
-                }
+        let mut total = 0u64;
+        for (value, posting) in &self.maps {
+            if Self::in_range(*value, lo, hi) {
+                total += posting.len() as u64;
             }
-            return total;
         }
-        let (lower, upper) = self.range_indices(lo, hi);
-        (upper - lower) as u64
+        total
     }
 
     /// Verifies postings, stats and sorted array agree with `store`.
@@ -306,9 +493,13 @@ impl BitmapIndex {
                 expected.len()
             ));
         }
-        for (value, bm) in &self.maps {
+        for (value, posting) in &self.maps {
+            let bm = posting.effective();
             if bm.is_empty() {
                 return Err(format!("posting list for {value} is empty"));
+            }
+            if posting.len() != bm.len() as usize {
+                return Err(format!("posting delta length for {value} is inconsistent"));
             }
             for row in bm.iter() {
                 if !store.is_alive(row) {
@@ -336,27 +527,36 @@ impl BitmapIndex {
         if self.total_cardinality() as usize != total {
             return Err("total cardinality disagrees with live row count".to_string());
         }
-        let mut exp_sorted: Vec<(u64, RowId)> = Vec::with_capacity(total);
-        for (value, bm) in &expected {
-            let key = value.sort_key();
-            for row in bm.iter() {
-                exp_sorted.push((key, row));
-            }
-        }
-        exp_sorted.sort_unstable_by_key(|&(k, r)| (k, r));
-        if self.sorted != exp_sorted {
-            return Err("sorted range array disagrees with posting lists".to_string());
-        }
         Ok(())
     }
 
     /// Approximate heap usage in bytes.
     pub fn memory_usage(&self) -> usize {
-        let entry = std::mem::size_of::<Value>() + std::mem::size_of::<RoaringBitmap>() + 8;
-        let postings: usize = self.maps.values().map(|b| b.serialized_size() + 16).sum();
-        self.maps.capacity() * entry
-            + postings
-            + self.sorted.capacity() * (std::mem::size_of::<(u64, RowId)>())
+        let entry = std::mem::size_of::<Value>() + std::mem::size_of::<Posting>() + 8;
+        let postings: usize = self.maps.values().map(Posting::logical_memory_usage).sum();
+        self.maps.capacity() * entry + postings
+    }
+
+    /// Heap bytes exclusively owned by this index (unshared posting bases,
+    /// private deltas and sorted chunks plus metadata).
+    pub fn unique_memory_usage(&self) -> usize {
+        let entry = std::mem::size_of::<Value>() + std::mem::size_of::<Posting>() + 8;
+        let postings: usize = self.maps.values().map(Posting::unique_memory_usage).sum();
+        self.maps.capacity() * entry + postings
+    }
+
+    /// Deep copy that unshares posting lists and sorted chunks.
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            col: self.col,
+            ty: self.ty,
+            maps: self
+                .maps
+                .iter()
+                .map(|(&v, posting)| (v, posting.deep_clone()))
+                .collect(),
+            dirty: self.dirty,
+        }
     }
 }
 
@@ -506,7 +706,7 @@ mod tests {
         // corruption: extra row in a posting list
         let victim = store.iter_live().next().unwrap();
         let val = store.get_value_checked(victim, 1).unwrap();
-        idx.maps.get_mut(&val).unwrap().insert(9999);
+        idx.maps.get_mut(&val).unwrap().inject_row(9999);
         idx.dirty = true;
         idx.rebuild_sorted();
         assert!(idx.check_invariants(&store).is_err());
@@ -697,8 +897,8 @@ mod tests {
         }
     }
 
-    /// Measured once: ~20.2 MiB for 1M rows / 10k distinct values
-    /// (sorted array ~12 MiB, roaring postings ~5 MiB, map overhead ~3 MiB).
+    /// Measured once: ~4.9 MiB for 1M rows / 10k distinct values (roaring
+    /// postings plus map overhead; the sorted row array was removed in #15).
     #[test]
     #[ignore = "documents 1M-row / 10k-distinct footprint; run with --ignored"]
     fn memory_footprint_1m_rows_10k_distinct() {

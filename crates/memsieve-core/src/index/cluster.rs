@@ -8,15 +8,382 @@
 //! sorted-vector or persistent-tree representation can replace the internals
 //! later without changing the public API.
 
-use super::IndexError;
+use super::{mix_hash, shard_bits_for, IndexError};
 use crate::schema::{ClusterKey, ColumnType, SchemaError, TableSchema};
 use crate::store::RowStore;
 use crate::value::{RowId, Value};
-use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::Arc;
 
-/// Cluster sorted index for one declared cluster key.
-#[derive(Debug, Clone, Default)]
+const CLUSTER_LEAF: usize = 16;
+
+#[inline]
+fn cmp_entry(a_key: &[u8], a_row: RowId, b_key: &[u8], b_row: RowId) -> std::cmp::Ordering {
+    a_key.cmp(b_key).then(a_row.cmp(&b_row))
+}
+
+/// One persistent sorted leaf chunk storing fixed-width keys in a flat byte
+/// buffer plus row ids. Cloning allocates only two contiguous buffers (no
+/// per-key allocations) with one spare slot so a copy-then-insert does not
+/// reallocate.
+#[derive(Debug, Default)]
+struct ClusterChunk {
+    keys: Vec<u8>,
+    rows: Vec<RowId>,
+    key_width: usize,
+}
+
+impl Clone for ClusterChunk {
+    fn clone(&self) -> Self {
+        let cap = self.rows.len() + 1;
+        let mut keys = Vec::with_capacity(cap * self.key_width);
+        keys.extend_from_slice(&self.keys);
+        let mut rows = Vec::with_capacity(cap);
+        rows.extend_from_slice(&self.rows);
+        ClusterChunk {
+            keys,
+            rows,
+            key_width: self.key_width,
+        }
+    }
+}
+
+impl ClusterChunk {
+    fn new(key_width: usize) -> Self {
+        Self {
+            keys: Vec::new(),
+            rows: Vec::new(),
+            key_width,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline]
+    fn key_at(&self, idx: usize) -> &[u8] {
+        let w = self.key_width;
+        &self.keys[idx * w..(idx + 1) * w]
+    }
+
+    fn push(&mut self, key: &[u8], row: RowId) {
+        debug_assert_eq!(key.len(), self.key_width);
+        self.keys.extend_from_slice(key);
+        self.rows.push(row);
+    }
+
+    fn insert(&mut self, pos: usize, key: &[u8], row: RowId) {
+        debug_assert_eq!(key.len(), self.key_width);
+        let w = self.key_width;
+        self.keys.splice(pos * w..pos * w, key.iter().copied());
+        self.rows.insert(pos, row);
+    }
+
+    fn remove(&mut self, pos: usize) {
+        let w = self.key_width;
+        self.keys.drain(pos * w..(pos + 1) * w);
+        self.rows.remove(pos);
+    }
+
+    fn search(&self, key: &[u8], row: RowId) -> Result<usize, usize> {
+        let mut lo = 0usize;
+        let mut hi = self.rows.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match cmp_entry(self.key_at(mid), self.rows[mid], key, row) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(lo)
+    }
+
+    /// First index whose key is `> bound` (skip_equal) or `>= bound`.
+    fn lower_bound(&self, bound: &[u8], skip_equal: bool) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.rows.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let k = self.key_at(mid);
+            let less = if skip_equal { k <= bound } else { k < bound };
+            if less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn last(&self) -> Option<(&[u8], RowId)> {
+        let n = self.rows.len();
+        if n == 0 {
+            None
+        } else {
+            Some((self.key_at(n - 1), self.rows[n - 1]))
+        }
+    }
+
+    fn memory_usage(&self) -> usize {
+        self.keys.capacity() + self.rows.capacity() * std::mem::size_of::<RowId>()
+    }
+}
+
+/// Persistent chunked sorted array of `(full_key, RowId)` for one shard.
+///
+/// Maintains the exact BTreeMap+BTreeSet iteration order (key ascending, then
+/// row id) while cloning shares all chunks and one insert/erase copies only a
+/// single small leaf chunk.
+#[derive(Debug, Default)]
+struct ClusterShard {
+    chunks: Vec<Arc<ClusterChunk>>,
+    len: usize,
+    key_width: usize,
+}
+
+impl Clone for ClusterShard {
+    fn clone(&self) -> Self {
+        let mut chunks = Vec::with_capacity(self.chunks.len() + 4);
+        chunks.extend(self.chunks.iter().cloned());
+        ClusterShard {
+            chunks,
+            len: self.len,
+            key_width: self.key_width,
+        }
+    }
+}
+
+impl ClusterShard {
+    fn new(key_width: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+            key_width,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn memory_usage(&self) -> usize {
+        let data: usize = self.chunks.iter().map(|c| c.memory_usage()).sum();
+        data + self.chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>()
+    }
+
+    fn unique_memory_usage(&self) -> usize {
+        let data: usize = self
+            .chunks
+            .iter()
+            .filter(|c| Arc::strong_count(c) == 1)
+            .map(|c| c.memory_usage())
+            .sum();
+        data + self.chunks.capacity() * std::mem::size_of::<Arc<ClusterChunk>>()
+    }
+
+    fn split_if_needed(&mut self, ci: usize) {
+        let len = self.chunks[ci].len();
+        if len > 2 * CLUSTER_LEAF {
+            let split = len / 2;
+            let right = {
+                let chunk = Arc::make_mut(&mut self.chunks[ci]);
+                let w = chunk.key_width;
+                let mut right = ClusterChunk::new(w);
+                right.keys.extend_from_slice(&chunk.keys[split * w..]);
+                right.rows.extend_from_slice(&chunk.rows[split..]);
+                chunk.keys.truncate(split * w);
+                chunk.rows.truncate(split);
+                right
+            };
+            self.chunks.insert(ci + 1, Arc::new(right));
+        }
+    }
+
+    /// Inserts `(key, row)`; returns false if the exact entry exists.
+    fn insert(&mut self, key: &[u8], row: RowId) -> bool {
+        if self.chunks.is_empty() {
+            let mut chunk = ClusterChunk::new(self.key_width);
+            chunk.push(key, row);
+            self.chunks.push(Arc::new(chunk));
+            self.len += 1;
+            return true;
+        }
+        let ci = self.chunks.partition_point(|c| match c.last() {
+            Some((lk, lr)) => cmp_entry(lk, lr, key, row) == std::cmp::Ordering::Less,
+            None => true,
+        });
+        if ci == self.chunks.len() {
+            let last = ci - 1;
+            Arc::make_mut(&mut self.chunks[last]).push(key, row);
+            self.split_if_needed(last);
+        } else {
+            let found = {
+                let chunk = Arc::make_mut(&mut self.chunks[ci]);
+                match chunk.search(key, row) {
+                    Ok(_) => true,
+                    Err(pos) => {
+                        chunk.insert(pos, key, row);
+                        false
+                    }
+                }
+            };
+            if found {
+                return false;
+            }
+            self.split_if_needed(ci);
+        }
+        self.len += 1;
+        true
+    }
+
+    fn remove(&mut self, key: &[u8], row: RowId) -> bool {
+        if self.chunks.is_empty() {
+            return false;
+        }
+        let ci = self.chunks.partition_point(|c| match c.last() {
+            Some((lk, lr)) => cmp_entry(lk, lr, key, row) == std::cmp::Ordering::Less,
+            None => true,
+        });
+        if ci >= self.chunks.len() {
+            return false;
+        }
+        let pos = {
+            let chunk = &self.chunks[ci];
+            match chunk.search(key, row) {
+                Ok(pos) => pos,
+                Err(_) => return false,
+            }
+        };
+        let empty = {
+            let chunk = Arc::make_mut(&mut self.chunks[ci]);
+            chunk.remove(pos);
+            chunk.len() == 0
+        };
+        if empty {
+            self.chunks.remove(ci);
+        }
+        self.len -= 1;
+        true
+    }
+
+    fn contains(&self, key: &[u8], row: RowId) -> bool {
+        if self.chunks.is_empty() {
+            return false;
+        }
+        let ci = self.chunks.partition_point(|c| match c.last() {
+            Some((lk, lr)) => cmp_entry(lk, lr, key, row) == std::cmp::Ordering::Less,
+            None => true,
+        });
+        if ci >= self.chunks.len() {
+            return false;
+        }
+        self.chunks[ci].search(key, row).is_ok()
+    }
+
+    /// Position of the first entry with `key >= bound` (or `> bound` when
+    /// `skip_equal`).
+    fn lower_bound(&self, bound: &[u8], skip_equal: bool) -> (usize, usize) {
+        let ci = self.chunks.partition_point(|c| match c.last() {
+            Some((lk, _)) => {
+                if skip_equal {
+                    lk <= bound
+                } else {
+                    lk < bound
+                }
+            }
+            None => true,
+        });
+        if ci >= self.chunks.len() {
+            return (self.chunks.len(), 0);
+        }
+        let off = self.chunks[ci].lower_bound(bound, skip_equal);
+        (ci, off)
+    }
+
+    fn deep_clone(&self) -> Self {
+        Self {
+            chunks: self
+                .chunks
+                .iter()
+                .map(|c| Arc::new((**c).clone()))
+                .collect(),
+            len: self.len,
+            key_width: self.key_width,
+        }
+    }
+}
+
+/// Ordered row iterator over a slice of persistent chunks.
+struct ClusterIter<'a> {
+    chunks: &'a [Arc<ClusterChunk>],
+    ci: usize,
+    off: usize,
+    stop_prefix: Option<Vec<u8>>,
+    upper: Option<(Vec<u8>, bool)>,
+}
+
+impl<'a> ClusterIter<'a> {
+    fn new(
+        chunks: &'a [Arc<ClusterChunk>],
+        start: (usize, usize),
+        stop_prefix: Option<Vec<u8>>,
+        upper: Option<(Vec<u8>, bool)>,
+    ) -> Self {
+        Self {
+            chunks,
+            ci: start.0,
+            off: start.1,
+            stop_prefix,
+            upper,
+        }
+    }
+}
+
+impl Iterator for ClusterIter<'_> {
+    type Item = RowId;
+
+    fn next(&mut self) -> Option<RowId> {
+        loop {
+            if self.ci >= self.chunks.len() {
+                return None;
+            }
+            let chunks: &[Arc<ClusterChunk>] = self.chunks;
+            let chunk = chunks[self.ci].as_ref();
+            if self.off >= chunk.len() {
+                self.ci += 1;
+                self.off = 0;
+                continue;
+            }
+            let key = chunk.key_at(self.off);
+            if let Some(prefix) = &self.stop_prefix {
+                if !key.starts_with(prefix.as_slice()) {
+                    return None;
+                }
+            }
+            if let Some((upper_key, inclusive)) = &self.upper {
+                match key.cmp(upper_key.as_slice()) {
+                    std::cmp::Ordering::Greater => return None,
+                    std::cmp::Ordering::Equal if !*inclusive => return None,
+                    _ => {}
+                }
+            }
+            let row = chunk.rows[self.off];
+            self.off += 1;
+            return Some(row);
+        }
+    }
+}
+
+/// Copy-on-write sharded cluster sorted index for one declared cluster key.
+///
+/// Entries are `(hash_key, cluster_key) -> RowId` sorted by encoded key and
+/// row id, sharded by a hash of the encoded hash-key prefix so all groups
+/// sharing a hash key live in one shard. `seek_group`/`range` touch a single
+/// shard; updates clone only the touched shard and leaf chunks. Shard count
+/// grows automatically so sparse batches copy a small fraction of the index.
+#[derive(Debug, Clone)]
 pub struct ClusterIndex {
     hash_cols: Vec<usize>,
     cluster_cols: Vec<usize>,
@@ -25,8 +392,29 @@ pub struct ClusterIndex {
     hash_width: usize,
     cluster_width: usize,
     reversed: bool,
-    map: BTreeMap<Vec<u8>, BTreeSet<RowId>>,
+    shard_bits: u32,
+    shards: Vec<Option<Arc<ClusterShard>>>,
     len: usize,
+}
+
+/// Target number of entries per shard before rehashing.
+pub const CLUSTER_ENTRIES_PER_SHARD: usize = 32;
+
+impl Default for ClusterIndex {
+    fn default() -> Self {
+        Self {
+            hash_cols: Vec::new(),
+            cluster_cols: Vec::new(),
+            hash_types: Vec::new(),
+            cluster_types: Vec::new(),
+            hash_width: 0,
+            cluster_width: 0,
+            reversed: false,
+            shard_bits: 0,
+            shards: vec![None],
+            len: 0,
+        }
+    }
 }
 
 impl ClusterIndex {
@@ -83,7 +471,8 @@ impl ClusterIndex {
             hash_width,
             cluster_width,
             reversed,
-            map: BTreeMap::new(),
+            shard_bits: 0,
+            shards: vec![None],
             len: 0,
         })
     }
@@ -115,8 +504,72 @@ impl ClusterIndex {
 
     /// Removes all entries.
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.shard_bits = 0;
+        self.shards = vec![None];
         self.len = 0;
+    }
+
+    #[inline]
+    fn shard_index_prefix(&self, prefix: &[u8]) -> usize {
+        if self.hash_width == 0 {
+            return 0;
+        }
+        let mask = (1usize << self.shard_bits) - 1;
+        (mix_hash(prefix) as usize) & mask
+    }
+
+    #[inline]
+    fn shard_index_key(&self, key: &[u8]) -> usize {
+        let prefix_len = self.hash_width.min(key.len());
+        self.shard_index_prefix(&key[..prefix_len])
+    }
+
+    fn ensure_shard(&mut self, idx: usize) -> &mut ClusterShard {
+        let width = self.hash_width + self.cluster_width;
+        let slot = self.shards[idx].get_or_insert_with(|| Arc::new(ClusterShard::new(width)));
+        Arc::make_mut(slot)
+    }
+
+    fn maybe_grow(&mut self) {
+        if self.hash_width == 0 {
+            return;
+        }
+        let target = shard_bits_for(self.len + 1, CLUSTER_ENTRIES_PER_SHARD);
+        if target > self.shard_bits {
+            self.rehash(target);
+        }
+    }
+
+    fn rehash(&mut self, new_bits: u32) {
+        let new_len = 1usize << new_bits;
+        let mask = new_len - 1;
+        let hash_width = self.hash_width;
+        let key_width = self.hash_width + self.cluster_width;
+        let mut new_shards: Vec<Option<Arc<ClusterShard>>> = vec![None; new_len];
+        let old = std::mem::take(&mut self.shards);
+        self.shard_bits = new_bits;
+        for shard in old.into_iter().flatten() {
+            let shard = Arc::try_unwrap(shard).unwrap_or_else(|arc| (*arc).clone());
+            for chunk in shard.chunks {
+                let chunk = Arc::try_unwrap(chunk).unwrap_or_else(|arc| (*arc).clone());
+                for i in 0..chunk.rows.len() {
+                    let key = chunk.key_at(i);
+                    let row = chunk.rows[i];
+                    let idx = (mix_hash(&key[..hash_width]) as usize) & mask;
+                    match &mut new_shards[idx] {
+                        None => {
+                            let mut s = ClusterShard::new(key_width);
+                            s.insert(key, row);
+                            new_shards[idx] = Some(Arc::new(s));
+                        }
+                        Some(existing) => {
+                            Arc::make_mut(existing).insert(key, row);
+                        }
+                    }
+                }
+            }
+        }
+        self.shards = new_shards;
     }
 
     fn validate_part(values: &[Value], types: &[ColumnType]) -> Result<(), IndexError> {
@@ -231,7 +684,9 @@ impl ClusterIndex {
     }
 
     fn insert_encoded(&mut self, key: Vec<u8>, row_id: RowId) -> bool {
-        let added = self.map.entry(key).or_default().insert(row_id);
+        self.maybe_grow();
+        let idx = self.shard_index_key(&key);
+        let added = self.ensure_shard(idx).insert(&key, row_id);
         if added {
             self.len += 1;
         }
@@ -264,17 +719,20 @@ impl ClusterIndex {
     }
 
     fn erase_encoded(&mut self, key: &[u8], row_id: RowId) -> bool {
-        let mut remove_entry = false;
-        let removed = match self.map.get_mut(key) {
-            Some(set) => {
-                let r = set.remove(&row_id);
-                remove_entry = set.is_empty();
-                r
-            }
-            None => false,
+        let idx = self.shard_index_key(key);
+        let Some(shard) = self.shards[idx].as_ref() else {
+            return false;
         };
-        if remove_entry {
-            self.map.remove(key);
+        if !shard.contains(key, row_id) {
+            return false;
+        }
+        let (removed, empty) = {
+            let shard = self.ensure_shard(idx);
+            let removed = shard.remove(key, row_id);
+            (removed, shard.len() == 0)
+        };
+        if empty {
+            self.shards[idx] = None;
         }
         if removed {
             self.len -= 1;
@@ -289,12 +747,13 @@ impl ClusterIndex {
         hash_key: &[Value],
     ) -> Result<impl Iterator<Item = RowId> + 'a, IndexError> {
         let prefix = self.encode_hash(hash_key)?;
-        let range = self
-            .map
-            .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded));
-        Ok(range
-            .take_while(move |(k, _)| k.starts_with(prefix.as_slice()))
-            .flat_map(|(_, set)| set.iter().copied()))
+        let idx = self.shard_index_prefix(&prefix);
+        let shard = self.shards[idx].as_deref();
+        let (chunks, start) = match shard {
+            Some(s) => (s.chunks.as_slice(), s.lower_bound(&prefix, false)),
+            None => (&[][..], (0, 0)),
+        };
+        Ok(ClusterIter::new(chunks, start, Some(prefix), None))
     }
 
     /// Number of rows in the group for `hash_key`.
@@ -339,30 +798,42 @@ impl ClusterIndex {
             other => full(other),
         };
         let full_upper = full(upper);
-        let empty =
-            match (&full_lower, &full_upper) {
-                (Bound::Included(a), Bound::Included(b))
-                | (Bound::Excluded(a), Bound::Included(b)) => a > b,
-                (Bound::Included(a), Bound::Excluded(b))
-                | (Bound::Excluded(a), Bound::Excluded(b)) => a >= b,
-                _ => false,
-            };
-        let range = if empty {
-            None
-        } else {
-            Some(self.map.range((full_lower, full_upper)))
+        let idx = self.shard_index_prefix(&prefix);
+        let (chunks, start, upper_bound) = match self.shards[idx].as_deref() {
+            Some(shard) => {
+                let start = match &full_lower {
+                    Bound::Included(k) => shard.lower_bound(k, false),
+                    Bound::Excluded(k) => shard.lower_bound(k, true),
+                    Bound::Unbounded => (0, 0),
+                };
+                let upper_bound = match full_upper {
+                    Bound::Included(k) => Some((k, true)),
+                    Bound::Excluded(k) => Some((k, false)),
+                    Bound::Unbounded => None,
+                };
+                (shard.chunks.as_slice(), start, upper_bound)
+            }
+            None => (&[][..], (0, 0), None),
         };
-        Ok(range
-            .into_iter()
-            .flatten()
-            .take_while(move |(k, _)| k.starts_with(prefix.as_slice()))
-            .flat_map(|(_, set)| set.iter().copied()))
+        Ok(ClusterIter::new(chunks, start, Some(prefix), upper_bound))
     }
 
     /// Global ordered scan over all groups (hash key ascending, then cluster
     /// order, then `RowId`).
+    ///
+    /// Shards partition the key space by hash, so this collects entries and
+    /// sorts them by encoded key to preserve the global order.
     pub fn scan_all(&self) -> impl Iterator<Item = RowId> + '_ {
-        self.map.values().flat_map(|set| set.iter().copied())
+        let mut pairs: Vec<(Vec<u8>, RowId)> = Vec::with_capacity(self.len);
+        for shard in self.shards.iter().flatten() {
+            for chunk in &shard.chunks {
+                for i in 0..chunk.rows.len() {
+                    pairs.push((chunk.key_at(i).to_vec(), chunk.rows[i]));
+                }
+            }
+        }
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        pairs.into_iter().map(|(_, row)| row)
     }
 
     /// Rebuilds the index from the live rows of `store`.
@@ -390,22 +861,23 @@ impl ClusterIndex {
         }
         let mut total = 0usize;
         let mut seen = std::collections::HashSet::new();
-        for (key, set) in &self.map {
-            if set.is_empty() {
-                return Err("cluster index contains an empty posting set".to_string());
-            }
-            total += set.len();
-            for &row in set {
-                if !store.is_alive(row) {
-                    return Err(format!("cluster index entry points at dead row {row}"));
-                }
-                if !seen.insert(row) {
-                    return Err(format!("row {row} appears in multiple cluster entries"));
-                }
-                let vals = store.get_row(row).map_err(|e| e.to_string())?;
-                let expected = self.encode_row_key(&vals).map_err(|e| e.to_string())?;
-                if &expected != key {
-                    return Err(format!("cluster index entry for row {row} has wrong key"));
+        for shard in self.shards.iter().flatten() {
+            for chunk in &shard.chunks {
+                for i in 0..chunk.rows.len() {
+                    let row = chunk.rows[i];
+                    let key = chunk.key_at(i);
+                    total += 1;
+                    if !store.is_alive(row) {
+                        return Err(format!("cluster index entry points at dead row {row}"));
+                    }
+                    if !seen.insert(row) {
+                        return Err(format!("row {row} appears in multiple cluster entries"));
+                    }
+                    let vals = store.get_row(row).map_err(|e| e.to_string())?;
+                    let expected = self.encode_row_key(&vals).map_err(|e| e.to_string())?;
+                    if expected.as_slice() != key {
+                        return Err(format!("cluster index entry for row {row} has wrong key"));
+                    }
                 }
             }
         }
@@ -418,7 +890,10 @@ impl ClusterIndex {
         for row in store.iter_live() {
             let vals = store.get_row(row).map_err(|e| e.to_string())?;
             let key = self.encode_row_key(&vals).map_err(|e| e.to_string())?;
-            let found = self.map.get(&key).is_some_and(|set| set.contains(&row));
+            let idx = self.shard_index_key(&key);
+            let found = self.shards[idx]
+                .as_ref()
+                .is_some_and(|shard| shard.contains(&key, row));
             if !found {
                 return Err(format!("live row {row} missing from cluster index"));
             }
@@ -426,11 +901,51 @@ impl ClusterIndex {
         Ok(())
     }
 
-    /// Approximate heap usage in bytes.
+    /// Approximate heap usage in bytes (sharing counted in full).
     pub fn memory_usage(&self) -> usize {
-        let key_bytes: usize = self.map.keys().map(|k| k.len() + 24).sum();
-        let row_bytes: usize = self.map.values().map(|s| s.len() * 8).sum();
-        key_bytes + row_bytes + self.map.len() * 48
+        let shards: usize = self
+            .shards
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(|s| s.memory_usage())
+            .sum();
+        shards
+            + self.shards.capacity() * std::mem::size_of::<Option<Arc<ClusterShard>>>()
+            + std::mem::size_of::<Self>()
+    }
+
+    /// Heap bytes exclusively owned by this index instance.
+    pub fn unique_memory_usage(&self) -> usize {
+        let shards: usize = self
+            .shards
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .filter(|s| Arc::strong_count(s) == 1)
+            .map(|s| s.unique_memory_usage())
+            .sum();
+        shards
+            + self.shards.capacity() * std::mem::size_of::<Option<Arc<ClusterShard>>>()
+            + std::mem::size_of::<Self>()
+    }
+
+    /// Deep copy that unshares every shard and chunk.
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            hash_cols: self.hash_cols.clone(),
+            cluster_cols: self.cluster_cols.clone(),
+            hash_types: self.hash_types.clone(),
+            cluster_types: self.cluster_types.clone(),
+            hash_width: self.hash_width,
+            cluster_width: self.cluster_width,
+            reversed: self.reversed,
+            shard_bits: self.shard_bits,
+            shards: self
+                .shards
+                .iter()
+                .map(|s| s.as_ref().map(|shard| Arc::new(shard.deep_clone())))
+                .collect(),
+            len: self.len,
+        }
     }
 }
 
