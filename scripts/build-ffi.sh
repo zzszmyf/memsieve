@@ -127,3 +127,16 @@ cp "$SHARED_LIB" "$DIST_LIB/libmemsieve_ffi.$SHARED_EXT"
 
 echo "==> staged artifacts for $TARGET:"
 ls -l "$DIST_INCLUDE/memsieve.h" "$DIST_LIB/libmemsieve_ffi.a" "$DIST_LIB/libmemsieve_ffi.$SHARED_EXT"
+
+# Optional extra staging locations (used by custom Go cgo setups).
+if [[ -n "${MS_LIB_DIR:-}" ]]; then
+  mkdir -p "$MS_LIB_DIR"
+  cp "$STATIC_LIB" "$MS_LIB_DIR/libmemsieve_ffi.a"
+  cp "$SHARED_LIB" "$MS_LIB_DIR/libmemsieve_ffi.$SHARED_EXT"
+  echo "==> also staged libraries in $MS_LIB_DIR"
+fi
+if [[ -n "${MS_INCLUDE_DIR:-}" ]]; then
+  mkdir -p "$MS_INCLUDE_DIR"
+  cp "$HEADER_SRC" "$MS_INCLUDE_DIR/memsieve.h"
+  echo "==> also staged header in $MS_INCLUDE_DIR"
+fi
